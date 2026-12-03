@@ -2,7 +2,9 @@ package loggingproxy
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1393,4 +1396,330 @@ func TestCompressionPassthrough(t *testing.T) {
 	t.Logf("Successfully verified compression passthrough")
 	t.Logf("Backend received compressed data: %v", backendReceivedCompressed)
 	t.Logf("Logs contain decompressed data")
+}
+
+func TestReverseProxyDoesNotFollowRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		_, _ = io.WriteString(w, "should not be followed")
+	}))
+	defer target.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/secret", http.StatusFound)
+	}))
+	defer backend.Close()
+
+	proxy := NewProxyServer("")
+	if err := proxy.AddRoute("/api/", backend.URL+"/", &NoOpLogger{}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(server.URL + "/api/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusFound)
+	}
+	if got := resp.Header.Get("Location"); got != target.URL+"/secret" {
+		t.Fatalf("Location = %q, want %q", got, target.URL+"/secret")
+	}
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("redirect target was contacted %d times, want 0", hits)
+	}
+}
+
+func TestReverseProxyAbandoningLoggerDoesNotBreakForwarding(t *testing.T) {
+	expectedBody := strings.Repeat("payload-chunk-", 2048)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("backend read error: %v", err)
+			return
+		}
+		_, _ = w.Write(got)
+	}))
+	defer backend.Close()
+
+	proxy := NewProxyServer("")
+	if err := proxy.AddRoute("/api/", backend.URL+"/", abandoningLogger{}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/api/echo", "text/plain", strings.NewReader(expectedBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != expectedBody {
+		t.Fatalf("response length = %d, want %d", len(body), len(expectedBody))
+	}
+}
+
+func TestReverseProxyUpstreamFailureMarksRequestIncomplete(t *testing.T) {
+	captured := make(chan streamCapture, 1)
+	proxy := NewProxyServer("")
+	if err := proxy.AddRoute("/api/", "http://127.0.0.1:1/", &streamCaptureLogger{request: captured}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/api/fail", "text/plain", strings.NewReader("request-data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+
+	select {
+	case got := <-captured:
+		if got.err == nil {
+			t.Fatal("expected request capture to receive upstream error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for request capture error")
+	}
+}
+
+func TestReverseProxyDeflateUnknownAndMalformedGzipLogging(t *testing.T) {
+	t.Run("zlib-deflate", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		_, _ = zw.Write([]byte("hello zlib deflate"))
+		_ = zw.Close()
+
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "deflate")
+			_, _ = w.Write(buf.Bytes())
+		}))
+		defer backend.Close()
+
+		logger := newTestLogger()
+		proxy := NewProxyServer("")
+		if err := proxy.AddRoute("/api/", backend.URL+"/", logger); err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewServer(proxy)
+		defer server.Close()
+
+		resp, err := http.Get(server.URL + "/api/zlib")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		logger.wait(t)
+
+		if !strings.Contains(logger.responses[0].content, "hello zlib deflate") {
+			t.Fatalf("expected decompressed zlib body, got:\n%s", logger.responses[0].content)
+		}
+	})
+
+	t.Run("raw-deflate-fallback", func(t *testing.T) {
+		var buf bytes.Buffer
+		fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write([]byte("hello raw deflate"))
+		_ = fw.Close()
+
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "deflate")
+			_, _ = w.Write(buf.Bytes())
+		}))
+		defer backend.Close()
+
+		logger := newTestLogger()
+		proxy := NewProxyServer("")
+		if err := proxy.AddRoute("/api/", backend.URL+"/", logger); err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewServer(proxy)
+		defer server.Close()
+
+		resp, err := http.Get(server.URL + "/api/raw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		logger.wait(t)
+
+		if !strings.Contains(logger.responses[0].content, "hello raw deflate") {
+			t.Fatalf("expected decompressed raw deflate body, got:\n%s", logger.responses[0].content)
+		}
+	})
+
+	t.Run("unknown-encoding-header-framing", func(t *testing.T) {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "custom-enc")
+			_, _ = io.WriteString(w, "raw-payload-bytes")
+		}))
+		defer backend.Close()
+
+		logger := newTestLogger()
+		proxy := NewProxyServer("")
+		if err := proxy.AddRoute("/api/", backend.URL+"/", logger); err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewServer(proxy)
+		defer server.Close()
+
+		resp, err := http.Get(server.URL + "/api/unknown")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		logger.wait(t)
+
+		parts := strings.SplitN(logger.responses[0].content, "\r\n\r\n", 2)
+		if len(parts) != 2 {
+			t.Fatalf("missing header/body separator in:\n%s", logger.responses[0].content)
+		}
+		if !strings.Contains(parts[0], "X-Decompression-Error:") {
+			t.Fatalf("expected X-Decompression-Error in headers, got:\n%s", parts[0])
+		}
+		if !strings.Contains(parts[0], "Content-Encoding: custom-enc") {
+			t.Fatalf("expected Content-Encoding retained in headers, got:\n%s", parts[0])
+		}
+		if parts[1] != "raw-payload-bytes" {
+			t.Fatalf("body = %q, want %q", parts[1], "raw-payload-bytes")
+		}
+	})
+
+	t.Run("malformed-gzip-preserves-all-raw-bytes", func(t *testing.T) {
+		raw := "NOT-GZIP-AT-ALL-0123456789"
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = io.WriteString(w, raw)
+		}))
+		defer backend.Close()
+
+		logger := newTestLogger()
+		proxy := NewProxyServer("")
+		if err := proxy.AddRoute("/api/", backend.URL+"/", logger); err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewServer(proxy)
+		defer server.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, server.URL+"/api/badgzip", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		logger.wait(t)
+
+		parts := strings.SplitN(logger.responses[0].content, "\r\n\r\n", 2)
+		if len(parts) != 2 || parts[1] != raw {
+			t.Fatalf("malformed gzip body = %q, want %q", parts[len(parts)-1], raw)
+		}
+	})
+}
+
+func TestReverseProxyStripsHopByHopHeadersAndPreservesIncomingRequest(t *testing.T) {
+	gotHeaders := make(chan http.Header, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders <- r.Header.Clone()
+		w.Header().Set("Connection", "X-Resp-Hop")
+		w.Header().Set("X-Resp-Hop", "secret")
+		w.Header().Set("X-Keep", "yes")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	proxy := NewProxyServer("")
+	if err := proxy.AddRouteWithOptions("/api/", backend.URL+"/", &NoOpLogger{}, RouteOptions{
+		Authorization: &RouteAuthorization{BackendValue: "Bearer backend-token"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://proxy/api/check", nil)
+	req.Header.Set("Authorization", "Bearer client-original")
+	req.Header.Set("Connection", "X-Req-Hop")
+	req.Header.Set("X-Req-Hop", "drop-me")
+	req.Header.Set("Proxy-Authorization", "Basic leak")
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if req.Header.Get("Authorization") != "Bearer client-original" {
+		t.Fatalf("incoming request header was mutated: %q", req.Header.Get("Authorization"))
+	}
+	if rec.Header().Get("X-Resp-Hop") != "" {
+		t.Fatalf("hop-by-hop response header leaked: %q", rec.Header().Get("X-Resp-Hop"))
+	}
+	if rec.Header().Get("X-Keep") != "yes" {
+		t.Fatalf("X-Keep = %q, want yes", rec.Header().Get("X-Keep"))
+	}
+
+	forwarded := <-gotHeaders
+	if forwarded.Get("Proxy-Authorization") != "" || forwarded.Get("X-Req-Hop") != "" {
+		t.Fatalf("hop-by-hop request headers leaked upstream: %#v", forwarded)
+	}
+	if forwarded.Get("Authorization") != "Bearer backend-token" {
+		t.Fatalf("backend Authorization = %q", forwarded.Get("Authorization"))
+	}
+}
+
+func TestReverseProxyRejectsDuplicateRoutePattern(t *testing.T) {
+	proxy := NewProxyServer("")
+	if err := proxy.AddRoute("/api/", "http://example.test/", &NoOpLogger{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.AddRoute("/api/", "http://example.test/", &NoOpLogger{}); err == nil {
+		t.Fatal("expected duplicate route pattern to return an error instead of panicking")
+	}
+}
+
+func TestReverseProxyNotFoundCatchAllInProcess(t *testing.T) {
+	logger := newTestLogger()
+	proxy := NewProxyServer("")
+	if err := proxy.AddNotFoundCatchAll(logger); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/missing?a=1", nil)
+	req.Host = "0.0.0.0:5601"
+	proxy.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "No route found for /missing?a=1") {
+		t.Fatalf("unexpected body: %q", rec.Body.String())
+	}
+	logger.wait(t)
+	if len(logger.requests) != 1 || len(logger.responses) != 1 {
+		t.Fatalf("expected 1 request and 1 response log, got %d / %d", len(logger.requests), len(logger.responses))
+	}
 }

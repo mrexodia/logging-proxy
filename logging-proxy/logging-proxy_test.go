@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -492,5 +494,62 @@ logging:
 	}
 	if !strings.Contains(err.Error(), "at least one of server or proxy") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestLoadConfigRejectsUnknownYAMLFields(t *testing.T) {
+	_, err := loadConfig(writeTestConfig(t, `
+server:
+  port: 5601
+  host: "127.0.0.1"
+  unknown_typo: true
+`))
+	if err == nil {
+		t.Fatal("expected unknown YAML field to fail config loading")
+	}
+	if !strings.Contains(err.Error(), "unknown_typo") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestLoadConfigRejectsOutOfRangePorts(t *testing.T) {
+	for _, content := range []string{
+		"server:\n  port: -1\n",
+		"server:\n  port: 70000\n",
+		"proxy:\n  port: -5\n",
+		"proxy:\n  port: 65536\n",
+	} {
+		if _, err := loadConfig(writeTestConfig(t, content)); err == nil {
+			t.Fatalf("expected invalid port config to fail: %q", content)
+		}
+	}
+}
+
+func TestBuildReverseProxyCatchAllWorksWithWildcardHost(t *testing.T) {
+	config, err := loadConfig(writeTestConfig(t, `
+server:
+  host: "0.0.0.0"
+  port: 5601
+  not_found: "/404/"
+logging:
+  enabled: false
+routes:
+  api:
+    pattern: "/api/"
+    destination: "http://example.test/"
+`))
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	handler, err := buildReverseProxy(config, &loggingproxy.NoOpLogger{}, loggingproxy.HTTPClientProxyConfig{})
+	if err != nil {
+		t.Fatalf("buildReverseProxy failed: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://0.0.0.0:5601/unknown", nil)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (body=%q)", rec.Code, rec.Body.String())
 	}
 }

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -77,14 +79,25 @@ func (s *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+var routeWildcardRegex = regexp.MustCompile(`{[a-zA-Z0-9_.]+`)
+
+func registerMuxHandler(mux *http.ServeMux, pattern string, handler http.HandlerFunc) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("failed to register route pattern %q: %v", pattern, recovered)
+		}
+	}()
+	mux.HandleFunc(pattern, handler)
+	return nil
+}
+
 func (s *ProxyServer) AddRoute(pattern string, destination string, logger Logger) error {
 	return s.AddRouteWithOptions(pattern, destination, logger, RouteOptions{})
 }
 
 func (s *ProxyServer) AddRouteWithOptions(pattern string, destination string, logger Logger, options RouteOptions) error {
 	// Make sure the pattern doesn't contain a wildcard
-	wildcardRegex := regexp.MustCompile(`{[a-zA-Z0-9_.]+`)
-	if wildcardRegex.MatchString(pattern) {
+	if routeWildcardRegex.MatchString(pattern) {
 		return fmt.Errorf("pattern %s contains a wildcard, which is not supported", pattern)
 	}
 
@@ -110,25 +123,67 @@ func (s *ProxyServer) AddRouteWithOptions(pattern string, destination string, lo
 		return err
 	}
 
-	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+	return registerMuxHandler(s.mux, pattern, func(w http.ResponseWriter, r *http.Request) {
 		if authorization != nil {
 			if !authorization.acceptsClientValue(r.Header.Get(authorization.Header)) {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
-			if authorization.BackendValue == "" {
-				r.Header.Del(authorization.Header)
-			} else {
-				if r.Header == nil {
-					r.Header = make(http.Header)
-				}
-				r.Header.Set(authorization.Header, authorization.BackendValue)
-			}
 		}
-		s.handleRequest(w, r, *destinationURL, logger)
+		s.handleRequest(w, r, *destinationURL, logger, authorization)
 	})
+}
 
-	return nil
+// AddNotFoundCatchAll registers an in-process "/" fallback handler that logs
+// unmatched requests (when capture is enabled) and responds with HTTP 404
+// without opening a loopback proxy connection to itself.
+func (s *ProxyServer) AddNotFoundCatchAll(logger Logger) error {
+	return registerMuxHandler(s.mux, "/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		requestTime := time.Now()
+		bodyText := fmt.Sprintf("No route found for %s\n", r.URL.String())
+
+		if loggerCaptureEnabled(logger) {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			sourceURL := fmt.Sprintf("%s://%s%s", scheme, r.Host, r.URL.String())
+			requestContentEncoding := r.Header.Get("Content-Encoding")
+			metadata := RequestMetadata{
+				ID:                     uuid.New().String(),
+				Pattern:                r.Pattern,
+				Method:                 r.Method,
+				SourceURL:              sourceURL,
+				DestinationURL:         sourceURL,
+				RequestStartedAt:       requestTime,
+				RequestContentEncoding: requestContentEncoding,
+			}
+
+			var reqBodyBytes []byte
+			if r.Body != nil {
+				reqBodyBytes, _ = io.ReadAll(r.Body)
+				_ = r.Body.Close()
+			}
+			reqHeaders := r.Header.Clone()
+			go logDecompressedRequest(logger, metadata, requestTime, r.Method, sourceURL, r.Proto, reqHeaders, requestContentEncoding, io.NopCloser(bytes.NewReader(reqBodyBytes)))
+
+			responseTime := time.Now()
+			respHeaders := http.Header{
+				"Content-Type":           {"text/plain; charset=utf-8"},
+				"X-Content-Type-Options": {"nosniff"},
+			}
+			metadata.UpstreamResponseAt = &responseTime
+			metadata.UpstreamHeaderDurationMS = responseTime.Sub(requestTime).Milliseconds()
+			metadata.ResponseStatus = fmt.Sprintf("%d %s", http.StatusNotFound, http.StatusText(http.StatusNotFound))
+			metadata.ResponseStatusCode = http.StatusNotFound
+			go logDecompressedResponse(logger, metadata, responseTime, r.Proto, metadata.ResponseStatus, respHeaders, "", io.NopCloser(strings.NewReader(bodyText)))
+		}
+
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, bodyText)
+	})
 }
 
 func validateRouteAuthorization(authorization *RouteAuthorization) (*RouteAuthorization, error) {
@@ -203,71 +258,333 @@ func copyProxyStream(destination io.Writer, source io.Reader) (int64, error) {
 	return io.CopyBuffer(writer, reader, buffer[:])
 }
 
-func shouldSkipLoggedRequestHeader(name string) bool {
+type bestEffortTeeReader struct {
+	source   io.Reader
+	writer   *io.PipeWriter
+	disabled bool
+}
+
+func (t *bestEffortTeeReader) Read(p []byte) (int, error) {
+	n, err := t.source.Read(p)
+	if n > 0 && !t.disabled {
+		if _, writeErr := t.writer.Write(p[:n]); writeErr != nil {
+			// Logging is best-effort. Never fail proxying because the log
+			// reader closed early (e.g., disk full or abandoning logger).
+			t.disabled = true
+			_ = t.writer.CloseWithError(writeErr)
+		}
+	}
+	return n, err
+}
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailers",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+func stripHopByHopHeaders(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	for _, value := range headers.Values("Connection") {
+		for _, field := range strings.Split(value, ",") {
+			if field = strings.TrimSpace(field); field != "" {
+				headers.Del(field)
+			}
+		}
+	}
+	for _, name := range hopByHopHeaders {
+		if name == "Te" && strings.EqualFold(headers.Get("Te"), "trailers") {
+			continue
+		}
+		headers.Del(name)
+	}
+}
+
+func copyNonHopByHopHeaders(dst, src http.Header) {
+	cloned := src.Clone()
+	stripHopByHopHeaders(cloned)
+	for key, values := range cloned {
+		for _, value := range values {
+			dst.Add(key, value)
+		}
+	}
+}
+
+func applyRouteAuthorization(headers http.Header, authorization *RouteAuthorization) http.Header {
+	if authorization == nil {
+		return headers
+	}
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if authorization.BackendValue == "" {
+		headers.Del(authorization.Header)
+	} else {
+		headers.Set(authorization.Header, authorization.BackendValue)
+	}
+	return headers
+}
+
+func cloneRequestForProxy(request *http.Request, destinationURL url.URL, authorization *RouteAuthorization, keepUpgrade bool) *http.Request {
+	out := request.Clone(request.Context())
+	out.URL = &destinationURL
+	out.Host = destinationURL.Host
+	out.RequestURI = ""
+	out.Header = applyRouteAuthorization(out.Header, authorization)
+	if !keepUpgrade {
+		stripHopByHopHeaders(out.Header)
+	}
+	return out
+}
+
+func shouldSkipLoggedRequestHeader(name string, stripContentEncoding bool) bool {
 	return strings.EqualFold(name, "Host") ||
-		strings.EqualFold(name, "Content-Encoding") ||
+		(stripContentEncoding && strings.EqualFold(name, "Content-Encoding")) ||
 		strings.EqualFold(name, "Proxy-Authorization") ||
 		strings.EqualFold(name, "Proxy-Authenticate")
 }
 
-// decompressReader returns a reader that decompresses the input based on the Content-Encoding.
-// If encoding is empty or unknown, it returns the original reader.
-// Supports: gzip, deflate, br (brotli), compress, identity
-func decompressReader(r io.Reader, encoding string) (io.ReadCloser, error) {
-	// Normalize encoding (trim spaces, lowercase)
+func parseContentEncodings(encoding string) ([]string, error) {
 	encoding = strings.TrimSpace(strings.ToLower(encoding))
-
-	// Handle empty or identity encoding (no compression)
 	if encoding == "" || encoding == "identity" {
+		return nil, nil
+	}
+
+	parts := strings.Split(encoding, ",")
+	encodings := make([]string, 0, len(parts))
+	for _, part := range parts {
+		enc := strings.TrimSpace(part)
+		switch enc {
+		case "", "identity":
+			continue
+		case "gzip", "x-gzip", "deflate", "br":
+			encodings = append(encodings, enc)
+		case "compress", "x-compress":
+			return nil, fmt.Errorf("compress/LZW encoding not supported")
+		default:
+			return nil, fmt.Errorf("unknown encoding: %s", enc)
+		}
+	}
+	return encodings, nil
+}
+
+type prefixCaptureReader struct {
+	source    io.Reader
+	captured  bytes.Buffer
+	recording bool
+}
+
+func (p *prefixCaptureReader) Read(buf []byte) (int, error) {
+	n, err := p.source.Read(buf)
+	if n > 0 && p.recording {
+		p.captured.Write(buf[:n])
+	}
+	return n, err
+}
+
+// lazyGzipReader defers gzip header parsing until the first Read so logger
+// startup is not blocked waiting for body bytes. If the stream is empty it
+// returns EOF cleanly; if the header is invalid it replays the captured prefix
+// followed by the remaining raw bytes without losing data.
+type lazyGzipReader struct {
+	source io.Reader
+	reader io.Reader
+	closer io.Closer
+}
+
+func (l *lazyGzipReader) Read(p []byte) (int, error) {
+	if l.reader == nil {
+		capReader := &prefixCaptureReader{source: l.source, recording: true}
+		gr, err := gzip.NewReader(capReader)
+		capReader.recording = false
+		switch {
+		case err == nil:
+			capReader.captured.Reset()
+			l.reader = gr
+			l.closer = gr
+		case errors.Is(err, io.EOF) && capReader.captured.Len() == 0:
+			l.reader = bytes.NewReader(nil)
+			return 0, io.EOF
+		default:
+			l.reader = io.MultiReader(bytes.NewReader(capReader.captured.Bytes()), l.source)
+		}
+	}
+	return l.reader.Read(p)
+}
+
+func (l *lazyGzipReader) Close() error {
+	if l.closer != nil {
+		return l.closer.Close()
+	}
+	return nil
+}
+
+// lazyDeflateReader handles HTTP Content-Encoding: deflate (RFC 9110 zlib
+// wrapper) and falls back to raw RFC 1951 deflate for non-compliant peers.
+type lazyDeflateReader struct {
+	source io.Reader
+	reader io.Reader
+	closer io.Closer
+}
+
+func (l *lazyDeflateReader) Read(p []byte) (int, error) {
+	if l.reader == nil {
+		capReader := &prefixCaptureReader{source: l.source, recording: true}
+		zr, err := zlib.NewReader(capReader)
+		capReader.recording = false
+		switch {
+		case err == nil:
+			capReader.captured.Reset()
+			l.reader = zr
+			l.closer = zr
+		case errors.Is(err, io.EOF) && capReader.captured.Len() == 0:
+			l.reader = bytes.NewReader(nil)
+			return 0, io.EOF
+		default:
+			fr := flate.NewReader(io.MultiReader(bytes.NewReader(capReader.captured.Bytes()), l.source))
+			l.reader = fr
+			l.closer = fr
+		}
+	}
+	return l.reader.Read(p)
+}
+
+func (l *lazyDeflateReader) Close() error {
+	if l.closer != nil {
+		return l.closer.Close()
+	}
+	return nil
+}
+
+type multiReadCloser struct {
+	io.Reader
+	closers []io.Closer
+}
+
+func (m *multiReadCloser) Close() error {
+	var err error
+	for i := len(m.closers) - 1; i >= 0; i-- {
+		err = errors.Join(err, m.closers[i].Close())
+	}
+	return err
+}
+
+// decompressReader returns a reader that lazily decompresses the input based on
+// Content-Encoding. Supports: gzip, x-gzip, deflate (zlib + raw fallback), br,
+// identity, and comma-separated chains.
+func decompressReader(r io.Reader, encoding string) (io.ReadCloser, error) {
+	encodings, err := parseContentEncodings(encoding)
+	if err != nil {
+		return nil, err
+	}
+	if len(encodings) == 0 {
 		return io.NopCloser(r), nil
 	}
 
-	// Handle multiple encodings (applied in order, so decompress in reverse)
-	if strings.Contains(encoding, ",") {
-		encodings := strings.Split(encoding, ",")
-		// Decompress in reverse order (last encoding first)
-		var err error
-		currentReader := r
-		for i := len(encodings) - 1; i >= 0; i-- {
-			enc := strings.TrimSpace(encodings[i])
-			var rc io.ReadCloser
-			rc, err = decompressReader(currentReader, enc)
-			if err != nil {
-				return nil, fmt.Errorf("failed to decompress encoding %q: %w", enc, err)
-			}
-			currentReader = rc
+	current := r
+	var closers []io.Closer
+	for i := len(encodings) - 1; i >= 0; i-- {
+		switch encodings[i] {
+		case "gzip", "x-gzip":
+			gr := &lazyGzipReader{source: current}
+			current = gr
+			closers = append(closers, gr)
+		case "deflate":
+			dr := &lazyDeflateReader{source: current}
+			current = dr
+			closers = append(closers, dr)
+		case "br":
+			current = brotli.NewReader(current)
 		}
-		return io.NopCloser(currentReader), nil
 	}
-
-	// Single encoding
-	switch encoding {
-	case "gzip", "x-gzip":
-		gr, err := gzip.NewReader(r)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create gzip reader: %w", err)
-		}
-		return gr, nil
-
-	case "deflate":
-		// deflate is flate without the zlib wrapper
-		return flate.NewReader(r), nil
-
-	case "br":
-		// Brotli compression
-		return io.NopCloser(brotli.NewReader(r)), nil
-
-	case "compress", "x-compress":
-		// LZW compression (uncommon, not implementing for now)
-		return nil, fmt.Errorf("compress/LZW encoding not supported")
-
-	default:
-		// Unknown encoding, return as-is
-		return nil, fmt.Errorf("unknown encoding: %s", encoding)
-	}
+	return &multiReadCloser{Reader: current, closers: closers}, nil
 }
 
-func (s *ProxyServer) handleRequest(w http.ResponseWriter, request *http.Request, destinationURL url.URL, logger Logger) {
+func logDecompressedRequest(logger Logger, metadata RequestMetadata, timestamp time.Time, method, target, proto string, headers http.Header, contentEncoding string, body io.ReadCloser) {
+	defer body.Close()
+
+	var bodyReader io.Reader = body
+	var decompressErr error
+	stripEncoding := true
+	if contentEncoding != "" {
+		decompressed, err := decompressReader(body, contentEncoding)
+		if err != nil {
+			decompressErr = err
+			stripEncoding = false
+		} else {
+			defer decompressed.Close()
+			bodyReader = decompressed
+		}
+	}
+
+	var headerBuf bytes.Buffer
+	fmt.Fprintf(&headerBuf, "%s %s %s\r\n", method, target, proto)
+	for name, values := range headers {
+		if shouldSkipLoggedRequestHeader(name, stripEncoding) {
+			continue
+		}
+		for _, value := range values {
+			fmt.Fprintf(&headerBuf, "%s: %s\r\n", name, value)
+		}
+	}
+	if decompressErr != nil {
+		fmt.Fprintf(&headerBuf, "X-Decompression-Error: %v\r\n", decompressErr)
+	}
+	headerBuf.WriteString("\r\n")
+
+	logger.LogRequest(metadata, timestamp, &readCloser{
+		Reader: io.MultiReader(&headerBuf, bodyReader),
+		Closer: io.NopCloser(nil),
+	})
+}
+
+func logDecompressedResponse(logger Logger, metadata RequestMetadata, timestamp time.Time, proto, status string, headers http.Header, contentEncoding string, body io.ReadCloser) {
+	defer body.Close()
+
+	var bodyReader io.Reader = body
+	var decompressErr error
+	stripEncoding := true
+	if contentEncoding != "" {
+		decompressed, err := decompressReader(body, contentEncoding)
+		if err != nil {
+			decompressErr = err
+			stripEncoding = false
+		} else {
+			defer decompressed.Close()
+			bodyReader = decompressed
+		}
+	}
+
+	var headerBuf bytes.Buffer
+	fmt.Fprintf(&headerBuf, "%s %s\r\n", proto, status)
+	for name, values := range headers {
+		if stripEncoding && strings.EqualFold(name, "Content-Encoding") {
+			continue
+		}
+		for _, value := range values {
+			fmt.Fprintf(&headerBuf, "%s: %s\r\n", name, value)
+		}
+	}
+	if decompressErr != nil {
+		fmt.Fprintf(&headerBuf, "X-Decompression-Error: %v\r\n", decompressErr)
+	}
+	headerBuf.WriteString("\r\n")
+
+	logger.LogResponse(metadata, timestamp, &readCloser{
+		Reader: io.MultiReader(&headerBuf, bodyReader),
+		Closer: io.NopCloser(nil),
+	})
+}
+
+func (s *ProxyServer) handleRequest(w http.ResponseWriter, request *http.Request, destinationURL url.URL, logger Logger, authorization *RouteAuthorization) {
 	// Construct the target URL before deciding whether stream capture is needed.
 	path := request.PathValue("path")
 	if len(path) > 0 {
@@ -277,12 +594,12 @@ func (s *ProxyServer) handleRequest(w http.ResponseWriter, request *http.Request
 		destinationURL.RawQuery = request.URL.RawQuery
 	}
 	if isWebSocketUpgrade(request.Header) {
-		s.handleWebSocket(w, request, destinationURL, logger)
+		s.handleWebSocket(w, request, destinationURL, logger, authorization)
 		return
 	}
 
 	if !loggerCaptureEnabled(logger) {
-		s.handleRequestWithoutLogging(w, request, destinationURL)
+		s.handleRequestWithoutLogging(w, request, destinationURL, authorization)
 		return
 	}
 
@@ -295,10 +612,10 @@ func (s *ProxyServer) handleRequest(w http.ResponseWriter, request *http.Request
 	}
 	sourceURL := fmt.Sprintf("%s://%s%s", scheme, request.Host, request.URL.String())
 
-	// Capture request Content-Encoding before modifying the request
+	// Capture request Content-Encoding before modifying the request.
 	requestContentEncoding := request.Header.Get("Content-Encoding")
 
-	// Create request metadata
+	// Create request metadata.
 	metadata := RequestMetadata{
 		ID:                     uuid.New().String(),
 		Pattern:                request.Pattern,
@@ -309,174 +626,80 @@ func (s *ProxyServer) handleRequest(w http.ResponseWriter, request *http.Request
 		RequestContentEncoding: requestContentEncoding,
 	}
 
-	// Split request body stream for logging
+	outReq := cloneRequestForProxy(request, destinationURL, authorization, false)
+
+	// Split request body stream for logging (best-effort so logger failure cannot abort forwarding).
 	requestLogReader, requestLogWriter := io.Pipe()
+	sourceBody := request.Body
+	if sourceBody == nil {
+		sourceBody = http.NoBody
+	}
 	requestBody := readCloser{
-		Reader: io.TeeReader(request.Body, requestLogWriter),
-		Closer: request.Body,
+		Reader: &bestEffortTeeReader{source: sourceBody, writer: requestLogWriter},
+		Closer: sourceBody,
 	}
 	defer requestBody.Close()
+	outReq.Body = requestBody
 
-	// Modify the existing request to become the proxy request
-	request.URL = &destinationURL
-	request.Body = requestBody
-	request.Host = destinationURL.Host
-	request.RequestURI = "" // Must be empty in a client request
-
-	// Snapshot the outgoing request values before the client transport and
-	// response path can mutate them.
+	// Snapshot outgoing request values before the client transport runs.
 	requestMetadata := metadata
-	requestMethod := request.Method
-	requestProtocol := request.Proto
-	requestHeaders := request.Header.Clone()
+	requestMethod := outReq.Method
+	requestProtocol := outReq.Proto
+	requestHeaders := outReq.Header.Clone()
 
-	// Async request logging with header reconstruction (log the outgoing proxy request)
-	go func() {
-		defer requestLogReader.Close()
+	go logDecompressedRequest(logger, requestMetadata, requestTime, requestMethod, destinationURL.String(), requestProtocol, requestHeaders, requestContentEncoding, requestLogReader)
 
-		// Reconstruct proxy request headers
-		var headerBuf bytes.Buffer
-
-		// Write request line with full destination URL
-		fmt.Fprintf(&headerBuf, "%s %s %s\r\n", requestMethod, destinationURL.String(), requestProtocol)
-
-		// Write remaining headers, excluding hop-by-hop proxy auth and decompressed encoding headers.
-		for name, values := range requestHeaders {
-			if shouldSkipLoggedRequestHeader(name) {
-				continue
-			}
-			for _, value := range values {
-				fmt.Fprintf(&headerBuf, "%s: %s\r\n", name, value)
-			}
-		}
-
-		// Write separator between headers and body
-		headerBuf.WriteString("\r\n")
-
-		// Decompress the request body if needed
-		var bodyReader io.Reader = requestLogReader
-		if requestContentEncoding != "" {
-			decompressed, err := decompressReader(requestLogReader, requestContentEncoding)
-			if err != nil {
-				// If decompression fails, log the compressed data as-is
-				fmt.Fprintf(&headerBuf, "X-Decompression-Error: %v\r\n", err)
-			} else {
-				defer decompressed.Close()
-				bodyReader = decompressed
-			}
-		}
-
-		// Combine headers + body
-		logger.LogRequest(requestMetadata, requestTime, &readCloser{
-			Reader: io.MultiReader(&headerBuf, bodyReader),
-			Closer: io.NopCloser(nil), // The pipe closer is already deferred
-		})
-	}()
-
-	// Execute the proxy request synchronously
-	response, err := s.client.Do(request)
-
-	// Close the request writer now that request body has been consumed
-	requestLogWriter.Close()
-
+	// Execute the proxy request synchronously.
+	response, err := s.client.Do(outReq)
 	if err != nil {
-		// TODO: add a test case for this
+		_ = requestLogWriter.CloseWithError(err)
 		http.Error(w, fmt.Sprintf("[%s] proxy request failed: %v", metadata.ID, err), http.StatusBadGateway)
 		return
 	}
+	_ = requestLogWriter.Close()
 	defer response.Body.Close()
 
-	// Capture response timestamp and Content-Encoding
+	// Capture response timestamp and Content-Encoding.
 	responseTime := time.Now()
-	responseContentEncoding := response.Header.Get("Content-Encoding")
+	responseHeaders := response.Header.Clone()
+	responseContentEncoding := responseHeaders.Get("Content-Encoding")
 
-	// Update metadata with response encoding
-	// Also store upstream response status and header latency.
+	// Update metadata with upstream response status and header latency.
 	metadata.UpstreamResponseAt = &responseTime
 	metadata.UpstreamHeaderDurationMS = responseTime.Sub(requestTime).Milliseconds()
 	metadata.ResponseStatus = response.Status
 	metadata.ResponseStatusCode = response.StatusCode
 	metadata.ResponseContentEncoding = responseContentEncoding
 
-	// Send response headers as quickly as possible
-	for key, values := range response.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
+	// Send response headers as quickly as possible.
+	copyNonHopByHopHeaders(w.Header(), response.Header)
 	w.WriteHeader(response.StatusCode)
 
-	// Split response stream for logging
+	// Split response stream for logging (best-effort so logger failure cannot abort forwarding).
 	responseLogReader, responseLogWriter := io.Pipe()
-	responseBody := io.TeeReader(response.Body, responseLogWriter)
-	defer response.Body.Close()
+	responseBody := &bestEffortTeeReader{source: response.Body, writer: responseLogWriter}
 
-	// Async response logging with header reconstruction
-	go func() {
-		defer responseLogReader.Close()
-
-		// Reconstruct response headers
-		var headerBuf bytes.Buffer
-
-		// Write response status line
-		fmt.Fprintf(&headerBuf, "%s %s\r\n", response.Proto, response.Status)
-
-		// Write response headers (skip Content-Encoding as we're logging decompressed)
-		for name, values := range response.Header {
-			if strings.EqualFold(name, "Content-Encoding") {
-				continue
-			}
-			for _, value := range values {
-				fmt.Fprintf(&headerBuf, "%s: %s\r\n", name, value)
-			}
-		}
-
-		// Write separator between headers and body
-		headerBuf.WriteString("\r\n")
-
-		// Decompress the response body if needed
-		var bodyReader io.Reader = responseLogReader
-		if responseContentEncoding != "" {
-			decompressed, err := decompressReader(responseLogReader, responseContentEncoding)
-			if err != nil {
-				// If decompression fails, log the compressed data as-is
-				fmt.Fprintf(&headerBuf, "X-Decompression-Error: %v\r\n", err)
-			} else {
-				defer decompressed.Close()
-				bodyReader = decompressed
-			}
-		}
-
-		// Combine headers + body
-		logger.LogResponse(metadata, responseTime, &readCloser{
-			Reader: io.MultiReader(&headerBuf, bodyReader),
-			Closer: io.NopCloser(nil), // The pipe closer is already deferred
-		})
-	}()
+	responseProto := response.Proto
+	responseStatus := response.Status
+	go logDecompressedResponse(logger, metadata, responseTime, responseProto, responseStatus, responseHeaders, responseContentEncoding, responseLogReader)
 
 	// Headers and body chunks must reach the client without waiting for the
 	// response to finish. A failed copy/flush also marks the capture incomplete.
 	_, copyErr := copyProxyResponse(w, responseBody)
-	responseLogWriter.CloseWithError(copyErr)
+	_ = responseLogWriter.CloseWithError(copyErr)
 }
 
-func (s *ProxyServer) handleRequestWithoutLogging(w http.ResponseWriter, request *http.Request, destinationURL url.URL) {
-	request.URL = &destinationURL
-	request.Host = destinationURL.Host
-	request.RequestURI = ""
+func (s *ProxyServer) handleRequestWithoutLogging(w http.ResponseWriter, request *http.Request, destinationURL url.URL, authorization *RouteAuthorization) {
+	outReq := cloneRequestForProxy(request, destinationURL, authorization, false)
 
-	response, err := s.client.Do(request)
+	response, err := s.client.Do(outReq)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("proxy request failed: %v", err), http.StatusBadGateway)
 		return
 	}
 	defer response.Body.Close()
 
-	for key, values := range response.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
+	copyNonHopByHopHeaders(w.Header(), response.Header)
 	w.WriteHeader(response.StatusCode)
 	_, _ = copyProxyResponse(w, response.Body)
 }

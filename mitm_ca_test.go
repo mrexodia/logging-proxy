@@ -280,4 +280,58 @@ func TestMITMCAServeCRL(t *testing.T) {
 	if err := crl.CheckSignatureFrom(ca.intermediateCert); err != nil {
 		t.Fatalf("expected CRL to be signed by intermediate: %v", err)
 	}
+	if err := ca.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := ca.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+}
+
+func TestMITMCANormalizesCaseAndBracketedIPv6AndValidatesKeyPair(t *testing.T) {
+	certsDir := t.TempDir()
+	ca, err := NewMITMCA(MITMCAConfig{
+		CertsDir:     certsDir,
+		Organization: "Example Inspection",
+		CRLHost:      "::1",
+	})
+	if err != nil {
+		t.Fatalf("NewMITMCA failed: %v", err)
+	}
+	defer ca.Close()
+
+	if ca.crlURL != "http://[::1]/crl" {
+		t.Fatalf("crlURL = %q, want http://[::1]/crl", ca.crlURL)
+	}
+
+	c1, err := ca.getCert("API.Example.COM:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := ca.getCert("api.example.com.:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(c1.Certificate[0], c2.Certificate[0]) {
+		t.Fatal("expected normalized hostnames to share cached leaf cert")
+	}
+
+	ipv6Cert, err := ca.getCert("[::1]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ipv6Cert.Leaf.IPAddresses) != 1 || !ipv6Cert.Leaf.IPAddresses[0].Equal(net.ParseIP("::1")) {
+		t.Fatalf("expected IPv6 IP SAN, got IPAddresses=%v DNSNames=%v", ipv6Cert.Leaf.IPAddresses, ipv6Cert.Leaf.DNSNames)
+	}
+
+	// Mismatched cert/key pair must fail loadCA.
+	otherDir := t.TempDir()
+	otherCA, err := NewMITMCA(newMITMCATestConfig(otherDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherCA.Close()
+	if _, _, err := loadCA(filepath.Join(certsDir, "root-ca.crt"), filepath.Join(otherDir, "root-ca.key")); err == nil {
+		t.Fatal("expected mismatched CA cert and key to fail loadCA")
+	}
 }

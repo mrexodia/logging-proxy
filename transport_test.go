@@ -180,3 +180,16 @@ func TestReverseProxyUsesHTTPProxyFromEnvironment(t *testing.T) {
 		t.Fatal("environment proxy did not receive the request")
 	}
 }
+
+func TestParseProxyURLRejectsEmptyHostWithScheme(t *testing.T) {
+	for _, raw := range []string{"http://", "https://", "socks5://", "socks5h://", "ftp://127.0.0.1:21"} {
+		if got, err := ParseHTTPClientProxyURL(raw); err == nil {
+			t.Fatalf("ParseHTTPClientProxyURL(%q) = %v, want error", raw, got)
+		}
+	}
+	for _, raw := range []string{"127.0.0.1:8080", "[::1]:8080", "socks5://127.0.0.1:1080"} {
+		if _, err := ParseHTTPClientProxyURL(raw); err != nil {
+			t.Fatalf("ParseHTTPClientProxyURL(%q) unexpected error: %v", raw, err)
+		}
+	}
+}

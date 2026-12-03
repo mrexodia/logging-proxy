@@ -23,6 +23,9 @@ var assets embed.FS
 // ListenAddress intentionally accepts loopback only: captures can contain full
 // credentials and private bodies. Remote access can use an authenticated tunnel.
 func ListenAddress(host string, port int) (string, error) {
+	host = strings.TrimSpace(host)
+	host = strings.TrimPrefix(host, "[")
+	host = strings.TrimSuffix(host, "]")
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -36,8 +39,11 @@ func ListenAddress(host string, port int) (string, error) {
 }
 
 func loopback(host string) bool {
+	host = strings.TrimSpace(host)
+	host = strings.TrimPrefix(host, "[")
+	host = strings.TrimSuffix(host, "]")
 	ip := net.ParseIP(host)
-	return host == "localhost" || (ip != nil && ip.IsLoopback())
+	return strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())
 }
 
 func NewHandler(store *Store) http.Handler {
@@ -182,8 +188,7 @@ func (s *Store) list(w http.ResponseWriter, r *http.Request) {
 		if method != "" && t.Metadata.Method != method {
 			continue
 		}
-		search := t.Metadata.Method + " " + t.Metadata.SourceURL + " " + t.Metadata.DestinationURL + " " + t.Metadata.ID + " " + t.Metadata.Pattern + " " + strconv.Itoa(t.Metadata.ResponseStatusCode) + " " + strings.Join(t.MetadataFiles, " ")
-		if query != "" && !strings.Contains(strings.ToLower(search), query) {
+		if query != "" && !strings.Contains(t.search, query) {
 			continue
 		}
 		if total >= offset && len(items) < limit {

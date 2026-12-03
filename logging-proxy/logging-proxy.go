@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -132,6 +136,16 @@ func main() {
 	}
 	log.Print(proxyLogMessage)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	var closers []io.Closer
+	defer func() {
+		for _, c := range closers {
+			_ = c.Close()
+		}
+	}()
+
 	servers := []namedServer{}
 	if config.Server != nil {
 		reverseHandler, err := buildReverseProxy(config, logger, clientProxyConfig)
@@ -139,25 +153,30 @@ func main() {
 			log.Fatal(err)
 		}
 		servers = append(servers, namedServer{
-			name: "reverse",
+			name: "reverse proxy",
 			server: &http.Server{
-				Addr:                         fmt.Sprintf("%s:%d", config.Server.Host, config.Server.Port),
+				Addr:                         net.JoinHostPort(config.Server.Host, strconv.Itoa(config.Server.Port)),
 				Handler:                      reverseHandler,
+				ReadHeaderTimeout:            10 * time.Second,
 				DisableGeneralOptionsHandler: true,
 			},
 		})
 	}
 
 	if config.Proxy != nil {
-		forwardHandler, err := buildForwardProxy(config.Proxy, logger, clientProxyConfig)
+		forwardHandler, closer, err := buildForwardProxyWithCloser(config.Proxy, logger, clientProxyConfig)
 		if err != nil {
 			log.Fatal(err)
 		}
+		if closer != nil {
+			closers = append(closers, closer)
+		}
 		servers = append(servers, namedServer{
-			name: "forward",
+			name: "forward proxy",
 			server: &http.Server{
-				Addr:                         fmt.Sprintf("%s:%d", config.Proxy.Host, config.Proxy.Port),
+				Addr:                         net.JoinHostPort(config.Proxy.Host, strconv.Itoa(config.Proxy.Port)),
 				Handler:                      forwardHandler,
+				ReadHeaderTimeout:            10 * time.Second,
 				DisableGeneralOptionsHandler: true,
 			},
 		})
@@ -176,21 +195,46 @@ func main() {
 		if err != nil {
 			log.Fatal("Cannot open web UI log directory: ", err)
 		}
-		go store.Run(context.Background())
-		servers = append(servers, namedServer{name: "web UI", server: &http.Server{Addr: address, Handler: webui.NewHandler(store), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}})
+		go store.Run(ctx)
+		servers = append(servers, namedServer{
+			name: "web UI",
+			server: &http.Server{
+				Addr:              address,
+				Handler:           webui.NewHandler(store),
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       60 * time.Second,
+			},
+		})
 	}
 
 	errCh := make(chan error, len(servers))
 	for _, srv := range servers {
-		log.Printf("%s proxy starting on %s", srv.name, srv.server.Addr)
+		log.Printf("%s starting on %s", srv.name, srv.server.Addr)
 		go func(s namedServer) {
-			if err := s.server.ListenAndServe(); err != nil {
-				errCh <- fmt.Errorf("%s proxy failed: %w", s.name, err)
+			if err := s.server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("%s failed: %w", s.name, err)
 			}
 		}(srv)
 	}
 
-	log.Fatal(<-errCh)
+	select {
+	case err := <-errCh:
+		stop()
+		shutdownServers(servers)
+		log.Fatal(err)
+	case <-ctx.Done():
+		log.Print("Shutting down...")
+		shutdownServers(servers)
+	}
+}
+
+func shutdownServers(servers []namedServer) {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, srv := range servers {
+		_ = srv.server.Shutdown(shutdownCtx)
+		_ = srv.server.Close()
+	}
 }
 
 func buildGlobalLogger(config *Config) (loggingproxy.Logger, error) {
@@ -455,8 +499,15 @@ func buildReverseProxy(config *Config, globalLogger loggingproxy.Logger, clientP
 	}
 	noOpLogger := &loggingproxy.NoOpLogger{}
 
+	routeNames := make([]string, 0, len(config.Routes))
+	for routeName := range config.Routes {
+		routeNames = append(routeNames, routeName)
+	}
+	sort.Strings(routeNames)
+
 	hasCatchAll := false
-	for _, route := range config.Routes {
+	for _, routeName := range routeNames {
+		route := config.Routes[routeName]
 		logger := loggingproxy.Logger(noOpLogger)
 		loggingEnabled := config.Logging.Enabled
 		if route.Logging != nil {
@@ -498,15 +549,14 @@ func buildReverseProxy(config *Config, globalLogger loggingproxy.Logger, clientP
 		}
 	}
 
-	// Set up catch-all handler if no "/" route was configured
+	// Set up catch-all 404 handler in-process if no "/" route was configured.
 	if !hasCatchAll && config.Server.NotFound != "" {
-		notFoundURL := fmt.Sprintf("http://%s:%d%s", config.Server.Host, config.Server.Port, config.Server.NotFound)
-		log.Printf("Registering catch-all handler: %s", notFoundURL)
+		log.Printf("Registering in-process catch-all 404 handler (not_found: %s)", config.Server.NotFound)
 		logger := loggingproxy.Logger(noOpLogger)
 		if config.Logging.Enabled {
 			logger = globalLogger
 		}
-		if err := proxy.AddRoute("/", notFoundURL, logger); err != nil {
+		if err := proxy.AddNotFoundCatchAll(logger); err != nil {
 			return nil, fmt.Errorf("failed to add catch-all route: %w", err)
 		}
 	}
@@ -515,6 +565,11 @@ func buildReverseProxy(config *Config, globalLogger loggingproxy.Logger, clientP
 }
 
 func buildForwardProxy(config *ProxyConfig, globalLogger loggingproxy.Logger, clientProxyConfig loggingproxy.HTTPClientProxyConfig) (http.Handler, error) {
+	handler, _, err := buildForwardProxyWithCloser(config, globalLogger, clientProxyConfig)
+	return handler, err
+}
+
+func buildForwardProxyWithCloser(config *ProxyConfig, globalLogger loggingproxy.Logger, clientProxyConfig loggingproxy.HTTPClientProxyConfig) (http.Handler, io.Closer, error) {
 	options := loggingproxy.HTTPProxyOptions{
 		Logger:                    globalLogger,
 		MITM:                      config.MITM.Enabled,
@@ -527,7 +582,7 @@ func buildForwardProxy(config *ProxyConfig, globalLogger loggingproxy.Logger, cl
 
 	if config.Auth != nil {
 		if config.Auth.Username == "" || config.Auth.Password == "" {
-			return nil, fmt.Errorf("proxy.auth requires both username and password")
+			return nil, nil, fmt.Errorf("proxy.auth requires both username and password")
 		}
 		options.Auth = loggingproxy.HTTPProxyAuthConfig{
 			Username: config.Auth.Username,
@@ -536,10 +591,11 @@ func buildForwardProxy(config *ProxyConfig, globalLogger loggingproxy.Logger, cl
 		log.Printf("Forward proxy authentication enabled for user %q", config.Auth.Username)
 	}
 
+	var caCloser io.Closer
 	if config.MITM.Enabled {
 		crlHost, err := crlHostname(config.MITM.Hostname, config.Host, config.Port)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		ca, err := loggingproxy.NewMITMCA(loggingproxy.MITMCAConfig{
 			CertsDir:     config.MITM.CertsDir,
@@ -547,9 +603,10 @@ func buildForwardProxy(config *ProxyConfig, globalLogger loggingproxy.Logger, cl
 			CRLHost:      crlHost,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to initialize MITM CA: %w", err)
+			return nil, nil, fmt.Errorf("failed to initialize MITM CA: %w", err)
 		}
 		options.MITMCA = ca
+		caCloser = ca
 		if len(config.MITM.IncludeHosts) > 0 {
 			log.Printf("MITM included hosts: %s", strings.Join(config.MITM.IncludeHosts, ", "))
 		}
@@ -563,9 +620,12 @@ func buildForwardProxy(config *ProxyConfig, globalLogger loggingproxy.Logger, cl
 
 	proxy, err := loggingproxy.NewHTTPProxyServer(options)
 	if err != nil {
-		return nil, err
+		if caCloser != nil {
+			_ = caCloser.Close()
+		}
+		return nil, nil, err
 	}
-	return proxy, nil
+	return proxy, caCloser, nil
 }
 
 func crlHostname(configuredHostname, listenHost string, port int) (string, error) {
@@ -727,7 +787,9 @@ func loadConfig(filename string) (*Config, error) {
 	}
 
 	var config Config
-	if err := yaml.Unmarshal(data, &config); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&config); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 
@@ -757,6 +819,9 @@ func loadConfig(filename string) (*Config, error) {
 		if config.Server.Port == 0 {
 			config.Server.Port = 5601
 		}
+		if config.Server.Port < 1 || config.Server.Port > 65535 {
+			return nil, fmt.Errorf("server.port must be between 1 and 65535, got %d", config.Server.Port)
+		}
 	}
 	if config.Proxy != nil {
 		if config.Proxy.Host == "" {
@@ -764,6 +829,9 @@ func loadConfig(filename string) (*Config, error) {
 		}
 		if config.Proxy.Port == 0 {
 			config.Proxy.Port = 8080
+		}
+		if config.Proxy.Port < 1 || config.Proxy.Port > 65535 {
+			return nil, fmt.Errorf("proxy.port must be between 1 and 65535, got %d", config.Proxy.Port)
 		}
 	}
 	if config.WebUI != nil {

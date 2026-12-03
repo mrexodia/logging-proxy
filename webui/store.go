@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +58,7 @@ type Transaction struct {
 	Events        []Event               `json:"events,omitempty"`
 	MetadataFiles []string              `json:"metadata_files,omitempty"`
 	Problems      []string              `json:"problems,omitempty"`
+	search        string
 }
 
 type cachedMetadata struct {
@@ -73,16 +76,26 @@ func (c cachedMetadata) complete() bool {
 	return request && response
 }
 
+func filesEqual(a, b File) bool {
+	return a.Day == b.Day &&
+		a.Name == b.Name &&
+		a.Size == b.Size &&
+		a.Problem == b.Problem &&
+		a.Modified.Equal(b.Modified)
+}
+
 type Store struct {
-	dir          string
-	scanMu       sync.Mutex
-	mu           sync.RWMutex
-	cache        map[string]cachedMetadata
-	files        map[string]File
-	transactions []Transaction
-	revision     uint64
-	problem      string
-	wake         chan struct{}
+	dir           string
+	scanMu        sync.Mutex
+	mu            sync.RWMutex
+	cache         map[string]cachedMetadata
+	files         map[string]File
+	transactions  []Transaction
+	byKey         map[string]int
+	finishedFiles map[string]bool
+	revision      uint64
+	problem       string
+	wake          chan struct{}
 }
 
 func NewStore(directory string) (*Store, error) {
@@ -101,7 +114,14 @@ func NewStore(directory string) (*Store, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("log path is not a directory")
 	}
-	s := &Store{dir: dir, cache: make(map[string]cachedMetadata), files: make(map[string]File), wake: make(chan struct{})}
+	s := &Store{
+		dir:           dir,
+		cache:         make(map[string]cachedMetadata),
+		files:         make(map[string]File),
+		byKey:         make(map[string]int),
+		finishedFiles: make(map[string]bool),
+		wake:          make(chan struct{}),
+	}
 	if err := s.Scan(); err != nil {
 		return nil, err
 	}
@@ -283,19 +303,27 @@ func (s *Store) Scan() error {
 		s.mu.Unlock()
 		return err
 	}
-	files := make(map[string]File)
-	cache := make(map[string]cachedMetadata)
+	files := make(map[string]File, len(entries))
+	cache := make(map[string]cachedMetadata, len(s.cache))
+	metadataChanged := false
 	for _, file := range entries {
 		if strings.HasSuffix(file.Name, "_metadata.jsonl") || strings.HasSuffix(file.Name, "_metadata.json") {
 			cached, ok := s.cache[file.Name]
 			if !ok || !cached.complete() || cached.file.Size != file.Size || !cached.file.Modified.Equal(file.Modified) {
-				cached = s.readMetadata(file)
+				next := s.readMetadata(file)
+				if !ok || !filesEqual(cached.file, next.file) || cached.problem != next.problem || len(cached.events) != len(next.events) {
+					metadataChanged = true
+				}
+				cached = next
 			}
 			file = cached.file
 			file.Problem = cached.problem
 			cache[file.Name] = cached
 		}
 		files[file.Name] = file
+	}
+	if len(cache) != len(s.cache) {
+		metadataChanged = true
 	}
 	// Windows directory entries can retain old sizes while a writer keeps its
 	// handle open. Stat active captures through a read handle so long streams
@@ -318,17 +346,36 @@ func (s *Store) Scan() error {
 		}
 	}
 	s.mu.RLock()
-	changed := len(files) != len(s.files) || s.problem != ""
+	changed := metadataChanged || len(files) != len(s.files) || s.problem != ""
 	if !changed {
 		for name, file := range files {
-			if file != s.files[name] {
+			prev, ok := s.files[name]
+			if !ok || !filesEqual(file, prev) {
 				changed = true
 				break
 			}
 		}
 	}
+	existingTransactions := s.transactions
 	s.mu.RUnlock()
 	if !changed {
+		return nil
+	}
+
+	// Fast path: only body/archive sizes changed while metadata stayed identical.
+	// Refresh byte counts in place without rebuilding and re-sorting every transaction.
+	if !metadataChanged && len(existingTransactions) > 0 {
+		updated := make([]Transaction, len(existingTransactions))
+		copy(updated, existingTransactions)
+		for i := range updated {
+			updated[i].RequestBytes = files[updated[i].RequestFile].Size
+			updated[i].ResponseBytes = files[updated[i].ResponseFile].Size
+		}
+		s.cache = cache
+		s.mu.Lock()
+		s.files, s.transactions, s.problem = files, updated, ""
+		s.signalLocked()
+		s.mu.Unlock()
 		return nil
 	}
 
@@ -337,9 +384,10 @@ func (s *Store) Scan() error {
 	modernIDs := make(map[string]bool)
 	for name, cached := range cache {
 		if strings.HasSuffix(name, ".jsonl") {
+			dir := path.Dir(name)
 			for _, event := range cached.events {
 				if event.Metadata.ID != "" {
-					modernIDs[filepath.Dir(name)+"/"+event.Metadata.ID] = true
+					modernIDs[dir+"/"+event.Metadata.ID] = true
 				}
 			}
 		}
@@ -353,7 +401,7 @@ func (s *Store) Scan() error {
 		cached := cache[name]
 		groupID := name
 		if len(cached.events) > 0 && cached.events[0].Metadata.ID != "" {
-			groupID = filepath.Dir(name) + "/" + cached.events[0].Metadata.ID
+			groupID = path.Dir(name) + "/" + cached.events[0].Metadata.ID
 		}
 		if strings.HasSuffix(name, ".json") && modernIDs[groupID] {
 			continue
@@ -370,6 +418,7 @@ func (s *Store) Scan() error {
 			transaction.Problems = append(transaction.Problems, name+": "+cached.problem)
 		}
 	}
+	finishedFiles := make(map[string]bool)
 	transactions := make([]Transaction, 0, len(groups))
 	for _, t := range groups {
 		sort.SliceStable(t.Events, func(i, j int) bool { return t.Events[i].Timestamp.Before(t.Events[j].Timestamp) })
@@ -386,7 +435,11 @@ func (s *Store) Scan() error {
 				t.Started = event.Metadata.RequestStartedAt
 			}
 			if event.Metadata.ResponseStatusCode != 0 {
+				reqEncoding := t.Metadata.RequestContentEncoding
 				t.Metadata = event.Metadata
+				if t.Metadata.RequestContentEncoding == "" {
+					t.Metadata.RequestContentEncoding = reqEncoding
+				}
 			}
 			switch event.StreamType {
 			case "request":
@@ -395,6 +448,9 @@ func (s *Store) Scan() error {
 			case "response":
 				t.ResponseFile = event.Filename
 				responseDone = responseDone || event.Event == "response_completed"
+			}
+			if event.Filename != "" && strings.HasSuffix(event.Event, "_completed") {
+				finishedFiles[event.Filename] = true
 			}
 			if event.Error != "" {
 				t.State = "error"
@@ -417,6 +473,15 @@ func (s *Store) Scan() error {
 		}
 		t.RequestBytes = files[t.RequestFile].Size
 		t.ResponseBytes = files[t.ResponseFile].Size
+		t.search = strings.ToLower(
+			t.Metadata.Method + " " +
+				t.Metadata.SourceURL + " " +
+				t.Metadata.DestinationURL + " " +
+				t.Metadata.ID + " " +
+				t.Metadata.Pattern + " " +
+				strconv.Itoa(t.Metadata.ResponseStatusCode) + " " +
+				strings.Join(t.MetadataFiles, " "),
+		)
 		transactions = append(transactions, *t)
 	}
 	sort.Slice(transactions, func(i, j int) bool {
@@ -425,9 +490,13 @@ func (s *Store) Scan() error {
 		}
 		return transactions[i].Started.After(transactions[j].Started)
 	})
+	byKey := make(map[string]int, len(transactions))
+	for i, t := range transactions {
+		byKey[t.Key] = i
+	}
 	s.cache = cache
 	s.mu.Lock()
-	s.files, s.transactions, s.problem = files, transactions, ""
+	s.files, s.transactions, s.byKey, s.finishedFiles, s.problem = files, transactions, byKey, finishedFiles, ""
 	s.signalLocked()
 	s.mu.Unlock()
 	return nil
@@ -519,23 +588,15 @@ func (s *Store) readMetadata(file File) cachedMetadata {
 func (s *Store) transaction(key string) (Transaction, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, t := range s.transactions {
-		if t.Key == key {
-			return t, true
-		}
+	idx, ok := s.byKey[key]
+	if !ok || idx < 0 || idx >= len(s.transactions) {
+		return Transaction{}, false
 	}
-	return Transaction{}, false
+	return s.transactions[idx], true
 }
 
 func (s *Store) finished(name string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, t := range s.transactions {
-		for _, e := range t.Events {
-			if e.Filename == name && strings.HasSuffix(e.Event, "_completed") {
-				return true
-			}
-		}
-	}
-	return false
+	return s.finishedFiles[name]
 }

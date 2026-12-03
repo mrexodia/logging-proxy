@@ -32,3 +32,16 @@ test('fragmented WebSocket text preserves split UTF-8 and compressed continuatio
   decoder.push(Uint8Array.of(0x01,1,0xe2,0x89,0,0x80,2,0x82,0xac,0x41,1,0xff,0x80,1,0x00));
   assert.deepEqual(events,[['WebSocket · Text · fragmented',''],['WebSocket · Ping',''],['WebSocket · Continuation','€'],['WebSocket · Text · fragmented · compressed','ff'],['WebSocket · Continuation · compressed','00']]);
 });
+test('426 Upgrade Required response with Upgrade: websocket stays plain text',()=>{
+  let text='';
+  const decoder=new CaptureDecoder(()=>assert.fail('must not parse 426 body as WebSocket frames'),()=>{},s=>text+=s);
+  decoder.push(new TextEncoder().encode('HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nPlease upgrade'));
+  decoder.end();
+  assert.equal(text,'Please upgrade');
+});
+test('oversized SSE line discards remainder cleanly before next event',()=>{
+  const events=[];
+  const decoder=new SSEDecoder((...e)=>events.push(e));
+  decoder.push('data: '+'a'.repeat(2*1024*1024+100)+'\n\ndata: after\n\n');
+  assert.deepEqual(events,[['Large SSE line','Preview limit reached; use the raw capture.'],['message','after']]);
+});

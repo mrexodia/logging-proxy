@@ -169,7 +169,7 @@ Forward proxy behavior:
 
 `proxy.auth` is optional. Its username and password may be literal values or exact `${VARIABLE}` references resolved from the process environment and adjacent `.env` file. When configured, clients must use HTTP Basic proxy authentication, for example `HTTP_PROXY=http://proxy-user:proxy-password@127.0.0.1:8080`.
 
-MITM creates or loads a persistent root/intermediate CA hierarchy in `proxy.mitm.certs_dir`. Trust `root-ca.crt` once on clients. Leaf certificates are signed by the intermediate CA, expire after 24 hours, and include a CRL distribution point at `http://<hostname>:<proxy-port>/crl`. `proxy.mitm.hostname` overrides the CRL hostname and is required when `proxy.host` is `0.0.0.0`, `::`, or empty.
+MITM creates or loads a persistent root/intermediate CA hierarchy in `proxy.mitm.certs_dir`. Trust `root-ca.crt` once on clients. Leaf certificates are signed by the intermediate CA, expire after 24 hours, and include a CRL distribution point at `http://<hostname>:<proxy-port>/crl`. `proxy.mitm.hostname` overrides the CRL hostname and is required when `proxy.host` is `0.0.0.0` or `::` (an omitted `proxy.host` defaults to `localhost`).
 
 `proxy.mitm.logging_exclude_url_prefixes` skips disk logging for matching decrypted URLs while still forwarding the requests. Entries are absolute `http://` or `https://` URLs. A path ending in `/` matches everything below that prefix; a path without trailing `/` matches only that endpoint.
 

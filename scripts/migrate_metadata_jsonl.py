@@ -475,6 +475,17 @@ def dates_from_jsonl(path: Path) -> FileDates:
     )
 
 
+DAY_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def iter_jsonl_files(log_dir: Path) -> list[Path]:
+    paths: list[Path] = list(log_dir.glob("*_metadata.jsonl"))
+    for entry in sorted(log_dir.iterdir()):
+        if entry.is_dir() and not entry.is_symlink() and DAY_DIR_RE.match(entry.name):
+            paths.extend(entry.glob("*_metadata.jsonl"))
+    return sorted(paths)
+
+
 def repair_jsonl_file_times(log_dir: Path, dry_run: bool = False) -> int:
     if not log_dir.is_dir():
         print(f"error: log directory does not exist: {log_dir}", file=sys.stderr)
@@ -482,16 +493,17 @@ def repair_jsonl_file_times(log_dir: Path, dry_run: bool = False) -> int:
 
     repaired = 0
     errors: list[str] = []
-    for path in sorted(log_dir.glob("*_metadata.jsonl")):
+    for path in iter_jsonl_files(log_dir):
+        rel_name = path.relative_to(log_dir).as_posix()
         try:
             dates = dates_from_jsonl(path)
             if not dry_run:
                 apply_file_dates(path, dates)
         except (OSError, ValueError) as exc:
-            errors.append(f"failed to repair {path.name}: {exc}")
+            errors.append(f"failed to repair {rel_name}: {exc}")
             continue
         action = "would repair" if dry_run else "repair"
-        print(f"{action} {path.name}")
+        print(f"{action} {rel_name}")
         repaired += 1
 
     print(f"summary: repaired={repaired} errors={len(errors)}")

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -61,6 +62,7 @@ func testMITMCA(t *testing.T, logDir string) *MITMCA {
 	if err != nil {
 		t.Fatalf("failed to create MITM CA: %v", err)
 	}
+	t.Cleanup(func() { _ = ca.Close() })
 	return ca
 }
 
@@ -1309,5 +1311,65 @@ func TestHTTPProxyServerMITMLogsHTTPSBodies(t *testing.T) {
 	}
 	if !strings.Contains(responseLog, "hello claude") {
 		t.Fatalf("expected HTTPS response log to contain decrypted body, got %q", responseLog)
+	}
+}
+
+type connectRecordingLogger struct {
+	mu       sync.Mutex
+	connects []RequestMetadata
+}
+
+func (l *connectRecordingLogger) LogRequest(_ RequestMetadata, _ time.Time, body io.ReadCloser) {
+	defer body.Close()
+	_, _ = io.Copy(io.Discard, body)
+}
+
+func (l *connectRecordingLogger) LogResponse(_ RequestMetadata, _ time.Time, body io.ReadCloser) {
+	defer body.Close()
+	_, _ = io.Copy(io.Discard, body)
+}
+
+func (l *connectRecordingLogger) LogConnect(metadata RequestMetadata, _ time.Time) {
+	l.mu.Lock()
+	l.connects = append(l.connects, metadata)
+	l.mu.Unlock()
+}
+
+func TestHTTPProxyServerNonMITMLogsConnectToConsoleOnly(t *testing.T) {
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "tunneled")
+	}))
+	defer backend.Close()
+
+	logger := &connectRecordingLogger{}
+	proxyHandler, err := NewHTTPProxyServer(HTTPProxyOptions{
+		Logger: logger,
+		MITM:   false,
+	})
+	if err != nil {
+		t.Fatalf("failed to create forward proxy: %v", err)
+	}
+	proxy := httptest.NewServer(proxyHandler)
+	defer proxy.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(backend.Certificate())
+	client := newProxyClient(t, proxy.URL, &tls.Config{RootCAs: roots})
+
+	resp, err := client.Get(backend.URL + "/ping")
+	if err != nil {
+		t.Fatalf("CONNECT request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "tunneled" {
+		t.Fatalf("body = %q, want tunneled", string(body))
+	}
+
+	logger.mu.Lock()
+	connectCount := len(logger.connects)
+	logger.mu.Unlock()
+	if connectCount != 1 {
+		t.Fatalf("expected 1 CONNECT log when MITM=false, got %d", connectCount)
 	}
 }

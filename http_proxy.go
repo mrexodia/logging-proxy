@@ -1,7 +1,6 @@
 package loggingproxy
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -164,6 +163,11 @@ func NewHTTPProxyServer(options HTTPProxyOptions) (*HTTPProxyServer, error) {
 				return goproxy.OkConnect, host
 			}
 			return mitmAction, host
+		}))
+	} else {
+		proxy.OnRequest().HandleConnect(goproxy.FuncHttpsHandler(func(host string, ctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
+			server.logHTTPProxyConnect(host, ctx)
+			return goproxy.OkConnect, host
 		}))
 	}
 
@@ -499,7 +503,7 @@ func (s *HTTPProxyServer) handleRequest(request *http.Request, ctx *goproxy.Prox
 			return response, err
 		})
 		if request.Body != nil && request.Body != http.NoBody {
-			request.Body = &readCloser{Reader: io.TeeReader(request.Body, state.upgradeRequest), Closer: request.Body}
+			request.Body = &readCloser{Reader: &bestEffortTeeReader{source: request.Body, writer: state.upgradeRequest}, Closer: request.Body}
 		}
 		return request, nil
 	}
@@ -566,67 +570,11 @@ func (s *HTTPProxyServer) handleResponse(response *http.Response, ctx *goproxy.P
 }
 
 func (s *HTTPProxyServer) logHTTPProxyRequest(metadata RequestMetadata, timestamp time.Time, method, target, proto string, headers http.Header, contentEncoding string, body io.ReadCloser) {
-	defer body.Close()
-
-	var headerBuf bytes.Buffer
-	fmt.Fprintf(&headerBuf, "%s %s %s\r\n", method, target, proto)
-	for name, values := range headers {
-		if shouldSkipLoggedRequestHeader(name) {
-			continue
-		}
-		for _, value := range values {
-			fmt.Fprintf(&headerBuf, "%s: %s\r\n", name, value)
-		}
-	}
-	headerBuf.WriteString("\r\n")
-
-	var bodyReader io.Reader = body
-	if contentEncoding != "" {
-		decompressed, err := decompressReader(body, contentEncoding)
-		if err != nil {
-			fmt.Fprintf(&headerBuf, "X-Decompression-Error: %v\r\n", err)
-		} else {
-			defer decompressed.Close()
-			bodyReader = decompressed
-		}
-	}
-
-	s.logger.LogRequest(metadata, timestamp, &readCloser{
-		Reader: io.MultiReader(&headerBuf, bodyReader),
-		Closer: io.NopCloser(nil),
-	})
+	logDecompressedRequest(s.logger, metadata, timestamp, method, target, proto, headers, contentEncoding, body)
 }
 
 func (s *HTTPProxyServer) logHTTPProxyResponse(metadata RequestMetadata, timestamp time.Time, proto, status string, headers http.Header, contentEncoding string, body io.ReadCloser) {
-	defer body.Close()
-
-	var headerBuf bytes.Buffer
-	fmt.Fprintf(&headerBuf, "%s %s\r\n", proto, status)
-	for name, values := range headers {
-		if strings.EqualFold(name, "Content-Encoding") {
-			continue
-		}
-		for _, value := range values {
-			fmt.Fprintf(&headerBuf, "%s: %s\r\n", name, value)
-		}
-	}
-	headerBuf.WriteString("\r\n")
-
-	var bodyReader io.Reader = body
-	if contentEncoding != "" {
-		decompressed, err := decompressReader(body, contentEncoding)
-		if err != nil {
-			fmt.Fprintf(&headerBuf, "X-Decompression-Error: %v\r\n", err)
-		} else {
-			defer decompressed.Close()
-			bodyReader = decompressed
-		}
-	}
-
-	s.logger.LogResponse(metadata, timestamp, &readCloser{
-		Reader: io.MultiReader(&headerBuf, bodyReader),
-		Closer: io.NopCloser(nil),
-	})
+	logDecompressedResponse(s.logger, metadata, timestamp, proto, status, headers, contentEncoding, body)
 }
 
 func wrapBodyForLogging(body io.ReadCloser, logFunc func(io.ReadCloser)) io.ReadCloser {

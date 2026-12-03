@@ -103,6 +103,20 @@ func (c *upgradeCapture) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
+type closeWriter interface {
+	CloseWrite() error
+}
+
+func (c *upgradeCapture) CloseWrite() error {
+	c.requestMu.Lock()
+	_ = c.request.Close()
+	c.requestMu.Unlock()
+	if cw, ok := c.source.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 func (c *upgradeCapture) Close() error {
 	var err error
 	c.once.Do(func() {
@@ -143,56 +157,61 @@ func startUpgradeLog(logger Logger, metadata RequestMetadata, timestamp time.Tim
 	return writer
 }
 
-func (s *ProxyServer) handleWebSocket(w http.ResponseWriter, r *http.Request, destination url.URL, logger Logger) {
+func (s *ProxyServer) handleWebSocket(w http.ResponseWriter, r *http.Request, destination url.URL, logger Logger, authorization *RouteAuthorization) {
 	started := time.Now()
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
 	metadata := RequestMetadata{ID: uuid.NewString(), Pattern: r.Pattern, Method: r.Method, SourceURL: scheme + "://" + r.Host + r.URL.String(), DestinationURL: destination.String(), RequestStartedAt: started}
-	r.URL = &destination
-	r.Host = destination.Host
-	r.RequestURI = ""
+	outReq := cloneRequestForProxy(r, destination, authorization, true)
 	var requestWriter *io.PipeWriter
 	if loggerCaptureEnabled(logger) {
-		requestWriter = startUpgradeLog(logger, metadata, started, fmt.Sprintf("%s %s %s", r.Method, destination.String(), r.Proto), r.Header, false)
+		requestWriter = startUpgradeLog(logger, metadata, started, fmt.Sprintf("%s %s %s", outReq.Method, destination.String(), outReq.Proto), outReq.Header, false)
 		defer requestWriter.Close()
-		if r.Body != nil && r.Body != http.NoBody {
-			r.Body = &readCloser{Reader: io.TeeReader(r.Body, requestWriter), Closer: r.Body}
+		if outReq.Body != nil && outReq.Body != http.NoBody {
+			outReq.Body = &readCloser{Reader: &bestEffortTeeReader{source: outReq.Body, writer: requestWriter}, Closer: outReq.Body}
 		}
 	}
-	response, err := s.client.Do(r)
+	response, err := s.client.Do(outReq)
 	if err != nil {
+		if requestWriter != nil {
+			_ = requestWriter.CloseWithError(err)
+		}
 		http.Error(w, "WebSocket upstream failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer response.Body.Close()
 	responseTime := time.Now()
+	responseHeaders := response.Header.Clone()
+	responseContentEncoding := responseHeaders.Get("Content-Encoding")
 	metadata.UpstreamResponseAt = &responseTime
 	metadata.UpstreamHeaderDurationMS = responseTime.Sub(started).Milliseconds()
 	metadata.ResponseStatus = response.Status
 	metadata.ResponseStatusCode = response.StatusCode
-	var responseWriter *io.PipeWriter
-	if requestWriter != nil {
-		responseWriter = startUpgradeLog(logger, metadata, responseTime, response.Proto+" "+response.Status, response.Header, true)
-		defer responseWriter.Close()
-	}
+	metadata.ResponseContentEncoding = responseContentEncoding
 	if response.StatusCode != http.StatusSwitchingProtocols || !isWebSocketUpgrade(response.Header) {
-		for key, values := range response.Header {
-			for _, value := range values {
-				w.Header().Add(key, value)
-			}
-		}
+		copyNonHopByHopHeaders(w.Header(), response.Header)
 		w.WriteHeader(response.StatusCode)
 		var body io.Reader = response.Body
-		if responseWriter != nil {
-			body = io.TeeReader(body, responseWriter)
+		var responseWriter *io.PipeWriter
+		if requestWriter != nil {
+			responseReader, rw := io.Pipe()
+			responseWriter = rw
+			defer responseWriter.Close()
+			body = &bestEffortTeeReader{source: body, writer: responseWriter}
+			go logDecompressedResponse(logger, metadata, responseTime, response.Proto, response.Status, responseHeaders, responseContentEncoding, responseReader)
 		}
 		_, copyErr := copyProxyResponse(w, body)
 		if responseWriter != nil {
-			responseWriter.CloseWithError(copyErr)
+			_ = responseWriter.CloseWithError(copyErr)
 		}
 		return
+	}
+	var responseWriter *io.PipeWriter
+	if requestWriter != nil {
+		responseWriter = startUpgradeLog(logger, metadata, responseTime, response.Proto+" "+response.Status, responseHeaders, true)
+		defer responseWriter.Close()
 	}
 	upstream, ok := response.Body.(io.ReadWriteCloser)
 	if !ok {
@@ -223,10 +242,28 @@ func (s *ProxyServer) handleWebSocket(w http.ResponseWriter, r *http.Request, de
 	}
 	defer upstream.Close()
 	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(upstream, buffer); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(client, upstream); done <- struct{}{} }()
+	go func() {
+		_, _ = io.Copy(upstream, buffer)
+		if cw, ok := upstream.(closeWriter); ok {
+			_ = cw.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(client, upstream)
+		if cw, ok := client.(closeWriter); ok {
+			_ = cw.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
 	<-done
-	_ = client.Close()
-	_ = upstream.Close()
-	<-done
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		_ = client.Close()
+		_ = upstream.Close()
+		<-done
+	}
 }

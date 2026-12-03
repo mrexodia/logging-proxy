@@ -34,6 +34,7 @@ async function refresh() {
       if(state.mode==='files') {
         row.append(node('td',bytes(item.size),'muted')); const cell=node('td'); const label=node('div',item.name); label.style.overflowWrap='anywhere'; cell.append(label,node('div',item.problem||time(item.modified),'muted')); row.append(cell); const action=node('td'); const a=node('a','Download'); a.href=fileURL(item.name,true); a.download=item.name.split('/').pop(); action.append(a); row.append(action);
       } else {
+        row.dataset.key=item.key;
         if(item.key===state.key) row.classList.add('current'); const meta=item.metadata; const left=node('td'); left.append(node('div',meta.method||'—','method'),node('div',time(item.started),'time')); row.append(left);
         const middle=node('td'); const button=node('button',undefined,'row-link'); let target=meta.target_url||meta.source_url||item.metadata_files?.[0]||'Unknown request'; let path=target,host=''; try { const url=new URL(target); path=url.pathname+url.search; host=url.host; } catch {}
         button.title=target; button.append(node('strong',path),node('span',host||meta.id||'Metadata unavailable')); button.addEventListener('click',()=>select(item.key)); middle.append(button); row.append(middle);
@@ -45,9 +46,13 @@ async function refresh() {
   } catch(error) { if(seq===state.listSeq) notice('problem',error.message); }
 }
 
+function updateCurrentRow() {
+  for(const row of $('rows').children) row.classList.toggle('current',row.dataset.key===state.key);
+}
+
 async function select(key,update=false) {
   const seq=++state.detailSeq;
-  if(!update) { closeTail(); state.key=key; state.detail=null; state.rawOffset=0; state.tailName=null; state.following=true; $('follow').textContent='Pause stream'; $('raw-content').textContent=''; $('messages').replaceChildren(); $('select-hint').hidden=true; $('detail').hidden=false; $('detail-title').textContent='Loading capture…'; }
+  if(!update) { closeTail(); state.key=key; state.detail=null; state.rawOffset=0; state.tailName=null; state.following=true; updateCurrentRow(); $('follow').textContent='Pause stream'; $('raw-content').textContent=''; $('messages').replaceChildren(); $('select-hint').hidden=true; $('detail').hidden=false; $('detail-title').textContent='Loading capture…'; }
   try {
     const detail=await api(`/api/requests/${key}`); if(seq!==state.detailSeq||key!==state.key) return;
     state.detail=detail; const meta=detail.metadata;
@@ -57,7 +62,7 @@ async function select(key,update=false) {
     $('metadata').textContent=JSON.stringify(detail,null,2); $('metadata-links').replaceChildren();
     for(const name of detail.metadata_files||[]) { const a=node('a',name); a.href=fileURL(name,true); a.download=name.split('/').pop(); $('metadata-links').append(a); }
     notice('detail-problem',(detail.problems||[]).join('\n'));
-    syncCapture(); if(!update) refresh();
+    syncCapture();
   } catch(error) { if(seq===state.detailSeq) notice('detail-problem',error.message); }
 }
 
@@ -65,6 +70,7 @@ function closeTail() { state.tail?.close(); state.tail=null; }
 let decoder; let renderTimer; let messageBytes=0;
 let textPreview='';
 function resetPreview() {
+  if(renderTimer) { clearTimeout(renderTimer); renderTimer=null; }
   textPreview=''; messageBytes=0; $('raw-content').textContent=''; $('raw-content').classList.remove('stream-headers'); $('messages').replaceChildren(); state.tailOffset=0;
   decoder=new CaptureDecoder((label,text)=>{
     const preview=pretty(text).slice(0,2*1024*1024); const card=node('article',undefined,'message'); card.dataset.bytes=String(preview.length); messageBytes+=preview.length; card.append(node('div',label,'message-label'),node('pre',preview)); $('messages').append(card); while($('messages').childElementCount>300||messageBytes>2*1024*1024) {messageBytes-=Number($('messages').firstChild.dataset.bytes);$('messages').firstChild.remove();} scrollBottom();

@@ -63,7 +63,10 @@ func newHTTPClient(proxyConfig HTTPClientProxyConfig) (*http.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &http.Client{Transport: transport}, nil
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: noProxyRedirect,
+	}, nil
 }
 
 func newDirectTransport() *http.Transport {
@@ -73,7 +76,14 @@ func newDirectTransport() *http.Transport {
 }
 
 func newDirectHTTPClient() *http.Client {
-	return &http.Client{Transport: newDirectTransport()}
+	return &http.Client{
+		Transport:     newDirectTransport(),
+		CheckRedirect: noProxyRedirect,
+	}
+}
+
+func noProxyRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func cloneDefaultTransport() *http.Transport {
@@ -85,6 +95,9 @@ func cloneDefaultTransport() *http.Transport {
 	}
 
 	transport.Proxy = nil
+	// Prevent net/http from implicitly adding Accept-Encoding: gzip and
+	// transparently decompressing responses behind the proxy's back.
+	transport.DisableCompression = true
 	transport.MaxIdleConns = defaultMaxIdleConns
 	transport.MaxIdleConnsPerHost = defaultMaxIdleConnsPerHost
 	return transport
@@ -100,7 +113,13 @@ func (config HTTPClientProxyConfig) proxyFunc() (func(*http.Request) (*url.URL, 
 	}
 
 	if config.proxyFromEnvironmentEnabled() {
-		return proxyFromEnvironment, nil
+		envProxyFunc := proxyConfigFromEnvironment().ProxyFunc()
+		return func(request *http.Request) (*url.URL, error) {
+			if request == nil || request.URL == nil {
+				return nil, nil
+			}
+			return envProxyFunc(request.URL)
+		}, nil
 	}
 
 	return nil, nil
@@ -121,7 +140,7 @@ func parseProxyURL(rawProxyURL string) (*url.URL, error) {
 	}
 
 	proxyURL, err := url.Parse(rawProxyURL)
-	if err != nil || proxyURL.Scheme == "" || proxyURL.Host == "" {
+	if !strings.Contains(rawProxyURL, "://") && (err != nil || proxyURL.Scheme == "" || proxyURL.Host == "") {
 		proxyURLWithScheme, schemeErr := url.Parse("http://" + rawProxyURL)
 		if schemeErr == nil && proxyURLWithScheme.Scheme != "" && proxyURLWithScheme.Host != "" {
 			proxyURL = proxyURLWithScheme

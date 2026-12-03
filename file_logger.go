@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -114,7 +115,7 @@ func (f *FileLogger) logRawStream(metadata RequestMetadata, timestamp time.Time,
 	}
 	f.appendMetadataEvent(metadataFile, metadataPath, startedEvent)
 
-	logFile, createErr := os.Create(filePath)
+	logFile, createErr := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if createErr != nil {
 		// Keep consuming the pipe so a logging-side filesystem failure does not
 		// break or stall the proxied request.
@@ -132,6 +133,11 @@ func (f *FileLogger) logRawStream(metadata RequestMetadata, timestamp time.Time,
 	}
 
 	bytesWritten, copyErr := io.Copy(logFile, rawStream)
+	if copyErr != nil {
+		// Drain any remaining bytes from the pipe so a disk write failure does
+		// not stall or propagate backpressure into live proxied traffic.
+		_, _ = io.Copy(io.Discard, rawStream)
+	}
 	closeErr := logFile.Close()
 	streamErr := errors.Join(copyErr, closeErr)
 	completedAt := time.Now()
@@ -193,10 +199,24 @@ func (f *FileLogger) appendMetadataEvent(metadataFile *os.File, metadataPath str
 }
 
 func shortMetadataID(metadata RequestMetadata) string {
-	if len(metadata.ID) <= 8 {
-		return metadata.ID
+	id := metadata.ID
+	if len(id) > 8 {
+		id = id[:8]
 	}
-	return metadata.ID[:8]
+	var b strings.Builder
+	b.Grow(len(id))
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
 }
 
 func formatConsoleRequest(metadata RequestMetadata) string {

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,8 @@ type MITMCAConfig struct {
 	CRLHost string
 }
 
+const maxLeafCertCacheEntries = 1024
+
 // MITMCA is a self-contained certificate authority for TLS interception.
 // It manages a root CA, intermediate CA, leaf certificate generation with
 // caching, and a CRL endpoint.
@@ -54,6 +57,9 @@ type MITMCA struct {
 	crlMu  sync.RWMutex
 	crl    []byte
 	crlNum int64
+
+	stopCh    chan struct{}
+	closeOnce sync.Once
 }
 
 // NewMITMCA loads or generates the CA hierarchy and starts CRL refresh.
@@ -64,8 +70,12 @@ func NewMITMCA(config MITMCAConfig) (*MITMCA, error) {
 	if config.Organization == "" {
 		config.Organization = "Network Inspection"
 	}
-	if config.CRLHost == "" {
+	crlHost := strings.TrimSpace(config.CRLHost)
+	if crlHost == "" {
 		return nil, fmt.Errorf("MITMCAConfig.CRLHost is required")
+	}
+	if ip := net.ParseIP(crlHost); ip != nil && ip.To4() == nil {
+		crlHost = "[" + crlHost + "]"
 	}
 
 	if err := os.MkdirAll(config.CertsDir, 0755); err != nil {
@@ -98,11 +108,12 @@ func NewMITMCA(config MITMCAConfig) (*MITMCA, error) {
 		intermediateCert: intCert,
 		intermediateKey:  intKey,
 		chain:            [][]byte{intCert.Raw, rootCert.Raw},
-		crlURL:           fmt.Sprintf("http://%s/crl", config.CRLHost),
+		crlURL:           fmt.Sprintf("http://%s/crl", crlHost),
 		org:              config.Organization,
 		certsDir:         config.CertsDir,
 		certs:            make(map[string]*tls.Certificate),
 		crlNum:           1,
+		stopCh:           make(chan struct{}),
 	}
 
 	if err := ca.refreshCRL(); err != nil {
@@ -112,6 +123,19 @@ func NewMITMCA(config MITMCAConfig) (*MITMCA, error) {
 	go ca.crlRefreshLoop()
 
 	return ca, nil
+}
+
+// Close stops background CRL refresh goroutines owned by this MITMCA.
+func (ca *MITMCA) Close() error {
+	if ca == nil {
+		return nil
+	}
+	ca.closeOnce.Do(func() {
+		if ca.stopCh != nil {
+			close(ca.stopCh)
+		}
+	})
+	return nil
 }
 
 // RootCertPath returns the path to the root CA certificate file.
@@ -143,13 +167,17 @@ func (ca *MITMCA) ServeCRL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ca *MITMCA) getCert(host string) (*tls.Certificate, error) {
-	hostname := stripPort(host)
+	hostname := normalizeMITMHost(host)
+	if hostname == "" {
+		hostname = stripPort(host)
+	}
 
+	now := time.Now()
 	ca.certsMu.Lock()
 	defer ca.certsMu.Unlock()
 
 	if cert, ok := ca.certs[hostname]; ok {
-		if cert.Leaf != nil && time.Now().Before(cert.Leaf.NotAfter.Add(-5*time.Minute)) {
+		if cert.Leaf != nil && now.Before(cert.Leaf.NotAfter.Add(-5*time.Minute)) {
 			return cert, nil
 		}
 		delete(ca.certs, hostname)
@@ -159,8 +187,37 @@ func (ca *MITMCA) getCert(host string) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(ca.certs) >= maxLeafCertCacheEntries {
+		ca.evictCertCacheLocked(now)
+	}
 	ca.certs[hostname] = cert
 	return cert, nil
+}
+
+func (ca *MITMCA) evictCertCacheLocked(now time.Time) {
+	// First sweep expired or soon-to-expire certificates.
+	for name, cert := range ca.certs {
+		if cert.Leaf == nil || !now.Before(cert.Leaf.NotAfter.Add(-5*time.Minute)) {
+			delete(ca.certs, name)
+		}
+	}
+	// If still at capacity, evict the earliest-expiring entry.
+	for len(ca.certs) >= maxLeafCertCacheEntries {
+		var oldestName string
+		var oldestExpiry time.Time
+		for name, cert := range ca.certs {
+			if oldestName == "" || (cert.Leaf != nil && cert.Leaf.NotAfter.Before(oldestExpiry)) {
+				oldestName = name
+				if cert.Leaf != nil {
+					oldestExpiry = cert.Leaf.NotAfter
+				}
+			}
+		}
+		if oldestName == "" {
+			break
+		}
+		delete(ca.certs, oldestName)
+	}
 }
 
 func (ca *MITMCA) signHost(hostname string) (*tls.Certificate, error) {
@@ -203,7 +260,10 @@ func (ca *MITMCA) signHost(hostname string) (*tls.Certificate, error) {
 	chain := [][]byte{certDER}
 	chain = append(chain, ca.chain...)
 
-	leaf, _ := x509.ParseCertificate(certDER)
+	leaf, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse signed leaf certificate for %s: %w", hostname, err)
+	}
 
 	return &tls.Certificate{
 		Certificate: chain,
@@ -213,6 +273,9 @@ func (ca *MITMCA) signHost(hostname string) (*tls.Certificate, error) {
 }
 
 func (ca *MITMCA) refreshCRL() error {
+	ca.crlMu.Lock()
+	defer ca.crlMu.Unlock()
+
 	now := time.Now()
 	template := &x509.RevocationList{
 		Number:     big.NewInt(ca.crlNum),
@@ -225,19 +288,21 @@ func (ca *MITMCA) refreshCRL() error {
 		return err
 	}
 
-	ca.crlMu.Lock()
 	ca.crl = crl
 	ca.crlNum++
-	ca.crlMu.Unlock()
-
 	return nil
 }
 
 func (ca *MITMCA) crlRefreshLoop() {
 	ticker := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()
-	for range ticker.C {
-		_ = ca.refreshCRL()
+	for {
+		select {
+		case <-ca.stopCh:
+			return
+		case <-ticker.C:
+			_ = ca.refreshCRL()
+		}
 	}
 }
 
@@ -319,21 +384,55 @@ func loadOrGenerateCA(certPath, keyPath string, subject pkix.Name, parent *x509.
 	}
 
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	if err := os.WriteFile(certPath, certPEM, 0644); err != nil {
-		return nil, nil, fmt.Errorf("failed to write cert: %w", err)
-	}
-
 	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to marshal key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	if err := os.WriteFile(keyPath, keyPEM, 0600); err != nil {
+
+	if err := writeFileAtomic(certPath, certPEM, 0644); err != nil {
+		return nil, nil, fmt.Errorf("failed to write cert: %w", err)
+	}
+	if err := writeFileAtomic(keyPath, keyPEM, 0600); err != nil {
 		return nil, nil, fmt.Errorf("failed to write key: %w", err)
 	}
 
-	cert, _ := x509.ParseCertificate(certDER)
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse generated certificate: %w", err)
+	}
 	return cert, key, nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func loadCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.PrivateKey, error) {
@@ -372,6 +471,11 @@ func loadCA(certPath, keyPath string) (*x509.Certificate, *ecdsa.PrivateKey, err
 		if !ok {
 			return nil, nil, fmt.Errorf("key in %s is not ECDSA", keyPath)
 		}
+	}
+
+	certPub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !certPub.Equal(&key.PublicKey) {
+		return nil, nil, fmt.Errorf("CA certificate %s does not match private key %s", certPath, keyPath)
 	}
 
 	return cert, key, nil

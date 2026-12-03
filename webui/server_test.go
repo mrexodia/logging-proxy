@@ -358,3 +358,36 @@ func TestChangesAndEmbeddedAssets(t *testing.T) {
 		}
 	}
 }
+
+func TestLoopbackHostNormalizationAndIndexedLookups(t *testing.T) {
+	if addr, err := ListenAddress("[::1]", 5602); err != nil || addr != "[::1]:5602" {
+		t.Fatalf("ListenAddress([::1]) = %q, %v", addr, err)
+	}
+	if addr, err := ListenAddress("LOCALHOST", 5602); err != nil || addr != "LOCALHOST:5602" {
+		t.Fatalf("ListenAddress(LOCALHOST) = %q, %v", addr, err)
+	}
+
+	dir := t.TempDir()
+	fixture(t, dir, "idx1", time.Now().UTC(), true)
+	s, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(s)
+	for _, host := range []string{"LOCALHOST:5602", "[::1]", "[::1]:5602"} {
+		r := httptest.NewRequest("GET", "http://127.0.0.1/api/requests", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("loopback host %q rejected with %d", host, w.Code)
+		}
+	}
+
+	if !s.finished("idx1_response.bin") {
+		t.Fatal("expected finishedFiles index to report idx1_response.bin finished")
+	}
+	if tx, ok := s.transaction(s.transactions[0].Key); !ok || tx.Metadata.ID != "idx1" {
+		t.Fatalf("byKey lookup failed: ok=%v tx=%+v", ok, tx)
+	}
+}

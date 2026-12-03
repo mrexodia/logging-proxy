@@ -5,13 +5,13 @@ export function hex(bytes) { return Array.from(bytes,b=>b.toString(16).padStart(
 export function pretty(text) { try { return JSON.stringify(JSON.parse(text),null,2); } catch { return text; } }
 
 export class SSEDecoder {
-  constructor(emit) { this.emit=emit; this.line=''; this.cr=false; this.reset(); this.id=''; }
+  constructor(emit) { this.emit=emit; this.line=''; this.cr=false; this.discardLine=false; this.reset(); this.id=''; }
   reset() { this.data=[]; this.dataLength=0; this.type='message'; this.hasData=false; }
   push(text) {
     for(const c of text) {
       if(this.cr) { this.cr=false; if(c==='\n') continue; }
-      if(c==='\r'||c==='\n') { this.process(this.line); this.line=''; this.cr=c==='\r'; }
-      else { this.line+=c; if(this.line.length>2*1024*1024) { this.emit('Large SSE line','Preview limit reached; use the raw capture.'); this.line=''; this.reset(); } }
+      if(c==='\r'||c==='\n') { if(this.discardLine) { this.discardLine=false; } else { this.process(this.line); } this.line=''; this.cr=c==='\r'; }
+      else if(!this.discardLine) { this.line+=c; if(this.line.length>2*1024*1024) { this.emit('Large SSE line','Preview limit reached; use the raw capture.'); this.line=''; this.reset(); this.discardLine=true; } }
     }
   }
   process(line) {
@@ -61,8 +61,9 @@ export class CaptureDecoder {
       let end=-1; for(let i=Math.max(0,this.pending.length-3);i<data.length-3;i++) if(data[i]===13&&data[i+1]===10&&data[i+2]===13&&data[i+3]===10) { end=i; break; }
       if(end<0) { if(data.length>256*1024) { this.mode='text'; this.onText(this.text.decode(data,{stream:true})); this.pending=new Uint8Array(); } else this.pending=data; return; }
       const headers=new TextDecoder().decode(data.subarray(0,end)); this.onHeaders(headers); bytes=data.subarray(end+4); this.pending=new Uint8Array();
+      const isResponse=/^HTTP\//i.test(headers);
       if(/^content-type:\s*text\/event-stream\b/im.test(headers)) { this.mode='sse'; this.decoder=new SSEDecoder(this.emit); }
-      else if(/^upgrade:\s*websocket\s*$/im.test(headers)) { this.mode='websocket'; this.decoder=new WebSocketDecoder(this.emit); }
+      else if((!isResponse||/^HTTP\/\S+\s+101\b/i.test(headers))&&/^upgrade:\s*websocket\s*$/im.test(headers)) { this.mode='websocket'; this.decoder=new WebSocketDecoder(this.emit); }
       else this.mode='text';
     }
     if(this.mode==='websocket') this.decoder.push(bytes);

@@ -18,18 +18,24 @@ type streamCapture struct {
 }
 
 type streamCaptureLogger struct {
+	request  chan streamCapture
 	response chan streamCapture
 }
 
 func (l *streamCaptureLogger) LogRequest(_ RequestMetadata, _ time.Time, body io.ReadCloser) {
 	defer body.Close()
-	_, _ = io.Copy(io.Discard, body)
+	data, err := io.ReadAll(body)
+	if l.request != nil {
+		l.request <- streamCapture{body: data, err: err}
+	}
 }
 
 func (l *streamCaptureLogger) LogResponse(_ RequestMetadata, _ time.Time, body io.ReadCloser) {
 	defer body.Close()
 	data, err := io.ReadAll(body)
-	l.response <- streamCapture{body: data, err: err}
+	if l.response != nil {
+		l.response <- streamCapture{body: data, err: err}
+	}
 }
 
 func awaitStreamResult(t *testing.T, result <-chan error, stage string) {

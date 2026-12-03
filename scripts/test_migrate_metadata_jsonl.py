@@ -247,6 +247,33 @@ class MetadataMigrationTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(list(self.log_dir.glob("*_metadata.jsonl")), [])
 
+    def test_repairs_jsonl_dates_inside_daily_subdirectories(self) -> None:
+        day_dir = self.log_dir / "2026-08-23"
+        day_dir.mkdir()
+        jsonl_path = day_dir / "2026-08-23_15-00-00.100_abcdef12_metadata.jsonl"
+        events = [
+            {
+                "event": "request_started",
+                "stream_type": "request",
+                "timestamp": "2026-08-23T15:00:00.1000001+02:00",
+                "filename": "2026-08-23_15-00-00.100_abcdef12_request.bin",
+            },
+            {
+                "event": "response_completed",
+                "stream_type": "response",
+                "timestamp": "2026-08-23T15:00:00.2500004+02:00",
+                "filename": "2026-08-23_15-00-00.200_abcdef12_response.bin",
+            },
+        ]
+        jsonl_path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+        result = migration.repair_jsonl_file_times(self.log_dir)
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            jsonl_path.stat().st_mtime_ns,
+            migration.epoch_ns_from_iso("2026-08-23T15:00:00.2500004+02:00"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,11 +87,6 @@ routes:
   sglang:
     pattern: "/sglang/"
     destination: "http://spark.ogilvie.lan:30000/v1/"
-  camel:
-    pattern: "/camel/"
-    destination: "https://stream.camelai.com/v1/"
-    authorization:
-      backend_key: "${CAMEL_API_KEY}"
   vllm:
     pattern: "/vllm/"
     destination: "http://spark.ogilvie.lan:8888/v1/"
@@ -108,3 +103,18 @@ routes:
   maya:
     pattern: "/maya/"
     destination: "http://127.0.0.1:18000/v1/"
+  orcarouter:
+    pattern: "/orcarouter/"
+    destination: "https://api.orcarouter.ai/v1"
+    authorization:
+      backend_key: "${ORCAROUTER_API_KEY}"
+  ventris:
+    pattern: "/ventris/"
+    destination: "https://infra.ventris.io/v1"
+    authorization:
+      backend_key: "${VENTRIS_API_KEY}"
+  subq:
+    pattern: "/subq/"
+    destination: "https://api.subq.ai/v1"
+    authorization:
+      backend_key: "${SUBQ_API_KEY}"

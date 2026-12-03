@@ -3,28 +3,24 @@ package loggingproxy
 import (
 	"fmt"
 	"net"
-	"net/http"
 	"net/url"
+	"path"
 	"strings"
 )
 
-type urlPrefixMatcher struct {
-	muxes       map[string]*http.ServeMux
-	registered  map[string]struct{}
-	queryAll    map[string]bool
-	queryPrefix map[string][]string
+type urlPrefixRule struct {
+	path        string
+	isPrefix    bool
+	queryPrefix string
 }
 
-type urlPrefixMatchHandler struct{}
-
-func (urlPrefixMatchHandler) ServeHTTP(http.ResponseWriter, *http.Request) {}
+type urlPrefixMatcher struct {
+	rules map[string][]urlPrefixRule
+}
 
 func newURLPrefixMatcher(rawPrefixes []string) (*urlPrefixMatcher, error) {
 	matcher := &urlPrefixMatcher{
-		muxes:       map[string]*http.ServeMux{},
-		registered:  map[string]struct{}{},
-		queryAll:    map[string]bool{},
-		queryPrefix: map[string][]string{},
+		rules: map[string][]urlPrefixRule{},
 	}
 	for _, rawPrefix := range rawPrefixes {
 		rawPrefix = strings.TrimSpace(rawPrefix)
@@ -45,51 +41,34 @@ func newURLPrefixMatcher(rawPrefixes []string) (*urlPrefixMatcher, error) {
 			return nil, fmt.Errorf("invalid logging exclude URL prefix %q: unsupported scheme %q", rawPrefix, parsed.Scheme)
 		}
 
-		path := parsed.Path
-		if path == "" {
-			path = "/"
-		}
-		pattern := path
-		if strings.HasSuffix(path, "/") {
-			pattern += "{path...}"
-		}
-
-		muxKey := urlPrefixMuxKey(parsed)
-		mux := matcher.muxes[muxKey]
-		if mux == nil {
-			mux = http.NewServeMux()
-			matcher.muxes[muxKey] = mux
-		}
-
-		registrationKey := muxKey + "\x00" + pattern
-		if _, ok := matcher.registered[registrationKey]; !ok {
-			if err := registerURLPrefixPattern(mux, pattern); err != nil {
-				return nil, fmt.Errorf("invalid logging exclude URL prefix %q: %w", rawPrefix, err)
-			}
-			matcher.registered[registrationKey] = struct{}{}
-		}
-
-		if parsed.RawQuery == "" {
-			matcher.queryAll[registrationKey] = true
-		} else {
-			matcher.queryPrefix[registrationKey] = append(matcher.queryPrefix[registrationKey], parsed.RawQuery)
-		}
+		normalizedPath, isPrefix := normalizeURLPrefixPath(parsed.Path)
+		hostKey := urlPrefixHostKey(parsed)
+		matcher.rules[hostKey] = append(matcher.rules[hostKey], urlPrefixRule{
+			path:        normalizedPath,
+			isPrefix:    isPrefix,
+			queryPrefix: parsed.RawQuery,
+		})
 	}
 	return matcher, nil
 }
 
-func registerURLPrefixPattern(mux *http.ServeMux, pattern string) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("invalid mux pattern %q: %v", pattern, recovered)
-		}
-	}()
-	mux.Handle(pattern, urlPrefixMatchHandler{})
-	return nil
+func normalizeURLPrefixPath(rawPath string) (string, bool) {
+	if rawPath == "" {
+		return "/", true
+	}
+	isPrefix := strings.HasSuffix(rawPath, "/")
+	cleaned := path.Clean(rawPath)
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	if isPrefix && !strings.HasSuffix(cleaned, "/") {
+		cleaned += "/"
+	}
+	return cleaned, isPrefix
 }
 
 func (m *urlPrefixMatcher) Empty() bool {
-	return m == nil || len(m.muxes) == 0
+	return m == nil || len(m.rules) == 0
 }
 
 func (m *urlPrefixMatcher) Match(target *url.URL) bool {
@@ -97,34 +76,30 @@ func (m *urlPrefixMatcher) Match(target *url.URL) bool {
 		return false
 	}
 
-	mux := m.muxes[urlPrefixMuxKey(target)]
-	if mux == nil {
+	rules := m.rules[urlPrefixHostKey(target)]
+	if len(rules) == 0 {
 		return false
 	}
 
-	request := &http.Request{
-		Method: http.MethodGet,
-		URL:    target,
-		Host:   target.Host,
-	}
-	handler, pattern := mux.Handler(request)
-	if _, ok := handler.(urlPrefixMatchHandler); !ok {
-		return false
-	}
-
-	registrationKey := urlPrefixMuxKey(target) + "\x00" + pattern
-	if m.queryAll[registrationKey] {
-		return true
-	}
-	for _, queryPrefix := range m.queryPrefix[registrationKey] {
-		if strings.HasPrefix(target.RawQuery, queryPrefix) {
+	targetPath, _ := normalizeURLPrefixPath(target.Path)
+	for _, rule := range rules {
+		if rule.isPrefix {
+			if !strings.HasPrefix(targetPath, rule.path) {
+				continue
+			}
+		} else {
+			if targetPath != rule.path {
+				continue
+			}
+		}
+		if rule.queryPrefix == "" || strings.HasPrefix(target.RawQuery, rule.queryPrefix) {
 			return true
 		}
 	}
 	return false
 }
 
-func urlPrefixMuxKey(u *url.URL) string {
+func urlPrefixHostKey(u *url.URL) string {
 	return strings.ToLower(u.Scheme) + "\x00" + normalizeURLHost(u)
 }
 
