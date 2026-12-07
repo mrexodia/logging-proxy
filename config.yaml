@@ -118,3 +118,11 @@ routes:
     destination: "https://api.subq.ai/v1"
     authorization:
       backend_key: "${SUBQ_API_KEY}"
+  venice:
+    pattern: "/venice/"
+    destination: "https://api.venice.ai/api/v1"
+    authorization:
+      backend_key: "${VENICE_API_KEY}"
+  macstudio:
+    pattern: "/macstudio/"
+    destination: "http://mac-studio.ogilvie.lan:8088/v1"
