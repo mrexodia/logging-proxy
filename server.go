@@ -333,6 +333,13 @@ func applyRouteAuthorization(headers http.Header, authorization *RouteAuthorizat
 	return headers
 }
 
+// pathWithin reports whether path is base itself or below it, whether or not
+// base ends with a slash.
+func pathWithin(path, base string) bool {
+	base = strings.TrimSuffix(base, "/")
+	return path == base || strings.HasPrefix(path, base+"/")
+}
+
 func cloneRequestForProxy(request *http.Request, destinationURL url.URL, authorization *RouteAuthorization, keepUpgrade bool) *http.Request {
 	out := request.Clone(request.Context())
 	out.URL = &destinationURL
@@ -588,7 +595,14 @@ func (s *ProxyServer) handleRequest(w http.ResponseWriter, request *http.Request
 	// Construct the target URL before deciding whether stream capture is needed.
 	path := request.PathValue("path")
 	if len(path) > 0 {
-		destinationURL = *destinationURL.JoinPath(path)
+		joined := destinationURL.JoinPath(path)
+		// The wildcard value is decoded, and JoinPath resolves "..": an
+		// encoded "%2e%2e/" would otherwise climb out of the destination.
+		if !pathWithin(joined.Path, destinationURL.Path) {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		destinationURL = *joined
 	}
 	if len(request.URL.RawQuery) > 0 {
 		destinationURL.RawQuery = request.URL.RawQuery
