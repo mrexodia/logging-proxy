@@ -342,6 +342,12 @@ incomplete stream.
 
 For MITM HTTPS requests, the `.bin` files contain decrypted HTTP headers and bodies.
 
+Compressed bodies (`Content-Encoding`) are logged decompressed, up to 64 MiB
+per body. Past that, the logged body ends with a
+`[logging-proxy: decompressed body truncated at 67108864 bytes]` line, so a
+small decompression bomb cannot fill the log's disk. Forwarding is not
+affected: the compressed bytes always pass through whole.
+
 ### Migrating legacy metadata
 
 `scripts/migrate_metadata_jsonl.py` converts the previous per-stream
