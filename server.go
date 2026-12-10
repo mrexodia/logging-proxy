@@ -508,6 +508,55 @@ func decompressReader(r io.Reader, encoding string) (io.ReadCloser, error) {
 	return &multiReadCloser{Reader: current, closers: closers}, nil
 }
 
+// maxLoggedDecompressedBytes bounds how much of one decompressed body is
+// logged. Decompression only feeds the log, never forwarding, but a small
+// compressed body can expand without limit (a decompression bomb, made worse
+// by stacked encodings such as "gzip, gzip") and fill the log's disk.
+const maxLoggedDecompressedBytes = 64 << 20
+
+// cappedDecompressedReader yields at most limit decompressed bytes. Past
+// them, it stops decompressing, drains the compressed source so the tee that
+// feeds it never stalls forwarding, and ends with a truncation notice.
+type cappedDecompressedReader struct {
+	decompressed io.Reader
+	source       io.Reader
+	limit        int64
+	remaining    int64
+	tail         io.Reader
+}
+
+func newCappedDecompressedReader(decompressed, source io.Reader, limit int64) *cappedDecompressedReader {
+	return &cappedDecompressedReader{decompressed: decompressed, source: source, limit: limit, remaining: limit}
+}
+
+func (c *cappedDecompressedReader) Read(p []byte) (int, error) {
+	if c.tail != nil {
+		return c.tail.Read(p)
+	}
+	if c.remaining > 0 {
+		if int64(len(p)) > c.remaining {
+			p = p[:c.remaining]
+		}
+		n, err := c.decompressed.Read(p)
+		c.remaining -= int64(n)
+		return n, err
+	}
+	// The cap is reached: end here if the body ends here too.
+	var probe [1]byte
+	for {
+		n, err := c.decompressed.Read(probe[:])
+		if n > 0 {
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	_, _ = io.Copy(io.Discard, c.source)
+	c.tail = strings.NewReader(fmt.Sprintf("\r\n[logging-proxy: decompressed body truncated at %d bytes]\r\n", c.limit))
+	return c.tail.Read(p)
+}
+
 func logDecompressedRequest(logger Logger, metadata RequestMetadata, timestamp time.Time, method, target, proto string, headers http.Header, contentEncoding string, body io.ReadCloser) {
 	defer body.Close()
 
@@ -521,7 +570,7 @@ func logDecompressedRequest(logger Logger, metadata RequestMetadata, timestamp t
 			stripEncoding = false
 		} else {
 			defer decompressed.Close()
-			bodyReader = decompressed
+			bodyReader = newCappedDecompressedReader(decompressed, body, maxLoggedDecompressedBytes)
 		}
 	}
 
@@ -559,7 +608,7 @@ func logDecompressedResponse(logger Logger, metadata RequestMetadata, timestamp 
 			stripEncoding = false
 		} else {
 			defer decompressed.Close()
-			bodyReader = decompressed
+			bodyReader = newCappedDecompressedReader(decompressed, body, maxLoggedDecompressedBytes)
 		}
 	}
 
