@@ -342,6 +342,28 @@ incomplete stream.
 
 For MITM HTTPS requests, the `.bin` files contain decrypted HTTP headers and bodies.
 
+### Moving existing logs into daily directories
+
+Stop the proxy and any other log writers before using
+`scripts/migrate_daily_logs.py`. It validates the complete plan before moving
+anything, keeps transactions together by metadata references and full IDs, and
+never rewrites metadata or bodies or overwrites destination files. Existing
+daily directories are not scanned recursively.
+
+```bash
+# Validate without moving anything; print counts per day rather than every file.
+python3 scripts/migrate_daily_logs.py logs --dry-run --summary-only
+
+# After reviewing the preview, move the files while the proxy remains stopped.
+python3 scripts/migrate_daily_logs.py logs --summary-only
+```
+
+Progress updates on stderr show scanning, metadata reading, validation, and
+moving. Use `--no-progress` to disable them. Omit `--summary-only` to list each
+planned move and every warning; summary mode shows the first 20 warnings and a
+total count. A dry run still reads all metadata to validate transaction dates
+and references, so large directories or cold disks can take time.
+
 ### Migrating legacy metadata
 
 `scripts/migrate_metadata_jsonl.py` converts the previous per-stream
