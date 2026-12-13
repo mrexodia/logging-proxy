@@ -4,7 +4,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -47,7 +46,7 @@ func rawGet(t *testing.T, server *httptest.Server, path string) int {
 }
 
 func TestRoutePathCannotEscapeDestination(t *testing.T) {
-	for _, destinationPath := range []string{"/v1/", "/v1"} {
+	for _, destinationPath := range []string{"/v1/", "/v1", "/v1//", "//v1/", "/./v1/"} {
 		t.Run("destination "+destinationPath, func(t *testing.T) {
 			var mu sync.Mutex
 			var reached []string
@@ -91,7 +90,7 @@ func TestRoutePathCannotEscapeDestination(t *testing.T) {
 			}
 
 			// Paths that stay inside the destination still work, ".." included.
-			base := strings.TrimSuffix(destinationPath, "/")
+			const base = "/v1"
 			for path, want := range map[string]string{
 				"/api/models":                    base + "/models",
 				"/api/a/b":                       base + "/a/b",

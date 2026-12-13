@@ -118,6 +118,9 @@ func (s *ProxyServer) AddRouteWithOptions(pattern string, destination string, lo
 	if destinationURL.Path == "" {
 		destinationURL.Path = "/"
 	}
+	// Use the same normalization as wildcard requests for the containment
+	// check. Keep the original URL for requests with no path to append.
+	basePath := destinationURL.JoinPath().Path
 
 	authorization, err := validateRouteAuthorization(options.Authorization)
 	if err != nil {
@@ -131,7 +134,7 @@ func (s *ProxyServer) AddRouteWithOptions(pattern string, destination string, lo
 				return
 			}
 		}
-		s.handleRequest(w, r, *destinationURL, logger, authorization)
+		s.handleRequest(w, r, *destinationURL, basePath, logger, authorization)
 	})
 }
 
@@ -654,14 +657,14 @@ func logDecompressedResponse(logger Logger, metadata RequestMetadata, timestamp 
 	})
 }
 
-func (s *ProxyServer) handleRequest(w http.ResponseWriter, request *http.Request, destinationURL url.URL, logger Logger, authorization *RouteAuthorization) {
+func (s *ProxyServer) handleRequest(w http.ResponseWriter, request *http.Request, destinationURL url.URL, basePath string, logger Logger, authorization *RouteAuthorization) {
 	// Construct the target URL before deciding whether stream capture is needed.
 	path := request.PathValue("path")
 	if len(path) > 0 {
 		joined := destinationURL.JoinPath(path)
 		// The wildcard value is decoded, and JoinPath resolves "..": an
 		// encoded "%2e%2e/" would otherwise climb out of the destination.
-		if !pathWithin(joined.Path, destinationURL.Path) {
+		if !pathWithin(joined.Path, basePath) {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
