@@ -3,6 +3,16 @@ server:
   port: 5601
   host: "0.0.0.0"
   not_found: "/404/"
+  # Optional in-process 503 endpoint. To take a backend down for maintenance,
+  # point its route's destination at this endpoint and restart the proxy, e.g.
+  #   destination: "http://127.0.0.1:5601/503/"
+  # Clients receive an OpenAI-style JSON error containing `message`.
+  maintenance:
+    endpoint: "/503/"
+    message: "This endpoint is down for scheduled maintenance. Please retry later."
+    # body: '{"error": ...}'          # optional raw body, overrides message
+    # content_type: "application/json"
+    # retry_after: 60
 
 logging:
   enabled: true          # Enable logging globally by default
@@ -126,3 +136,8 @@ routes:
   macstudio:
     pattern: "/macstudio/"
     destination: "http://mac-studio.ogilvie.lan:8088/v1"
+  ckff:
+    pattern: "/ckff/"
+    destination: "https://aws.ckffai.com/v1"
+    authorization:
+      backend_key: "${CKFF_API_KEY}"

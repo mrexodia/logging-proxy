@@ -83,6 +83,21 @@ type ServerConfig struct {
 	Port     int    `yaml:"port"`
 	Host     string `yaml:"host"`
 	NotFound string `yaml:"not_found"`
+	// Maintenance is optional. If present, an in-process endpoint is registered
+	// that answers HTTP 503. Point a route's destination at it to take that
+	// backend down (e.g. destination: "http://127.0.0.1:5601/503/").
+	Maintenance *MaintenanceConfig `yaml:"maintenance"`
+}
+
+// MaintenanceConfig configures the in-process 503 endpoint.
+type MaintenanceConfig struct {
+	Endpoint string `yaml:"endpoint"` // e.g. "/503/"
+	// Message is wrapped in an OpenAI-style error envelope (default body).
+	Message string `yaml:"message"`
+	// Body, when set, is sent verbatim instead of the generated envelope.
+	Body        string `yaml:"body"`
+	ContentType string `yaml:"content_type"` // default: application/json
+	RetryAfter  int    `yaml:"retry_after"`  // seconds, default: 60
 }
 
 type Config struct {
@@ -546,6 +561,18 @@ func buildReverseProxy(config *Config, globalLogger loggingproxy.Logger, clientP
 		}
 		if route.Pattern == "/" {
 			hasCatchAll = true
+		}
+	}
+
+	if m := config.Server.Maintenance; m != nil && m.Endpoint != "" {
+		log.Printf("Registering in-process maintenance 503 endpoint: %s", m.Endpoint)
+		if err := proxy.AddMaintenanceEndpoint(m.Endpoint, loggingproxy.MaintenanceOptions{
+			Message:           m.Message,
+			Body:              m.Body,
+			ContentType:       m.ContentType,
+			RetryAfterSeconds: m.RetryAfter,
+		}); err != nil {
+			return nil, fmt.Errorf("failed to add maintenance endpoint: %w", err)
 		}
 	}
 

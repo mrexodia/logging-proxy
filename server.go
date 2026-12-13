@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -131,6 +132,68 @@ func (s *ProxyServer) AddRouteWithOptions(pattern string, destination string, lo
 			}
 		}
 		s.handleRequest(w, r, *destinationURL, logger, authorization)
+	})
+}
+
+// MaintenanceOptions configures the in-process maintenance endpoint.
+type MaintenanceOptions struct {
+	// Message is placed in an OpenAI-style error envelope. Ignored when Body is set.
+	Message string
+	// Body is sent verbatim when non-empty, overriding Message.
+	Body string
+	// ContentType of the response. Defaults to application/json.
+	ContentType string
+	// RetryAfterSeconds sets the Retry-After header. Defaults to 60.
+	RetryAfterSeconds int
+}
+
+const defaultMaintenanceMessage = "This endpoint is temporarily down for maintenance. Please retry later."
+
+// AddMaintenanceEndpoint registers an in-process endpoint (for example "/503/")
+// that answers every request beneath it with HTTP 503 and a fixed body. Point a
+// route's destination at it (e.g. http://127.0.0.1:5601/503/) to take that
+// backend down for maintenance while keeping the proxy and its logging running.
+func (s *ProxyServer) AddMaintenanceEndpoint(pattern string, options MaintenanceOptions) error {
+	if !strings.HasSuffix(pattern, "/") {
+		pattern += "/"
+	}
+
+	contentType := strings.TrimSpace(options.ContentType)
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	retryAfter := options.RetryAfterSeconds
+	if retryAfter <= 0 {
+		retryAfter = 60
+	}
+
+	body := options.Body
+	if body == "" {
+		message := strings.TrimSpace(options.Message)
+		if message == "" {
+			message = defaultMaintenanceMessage
+		}
+		encoded, err := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"message": message,
+				"type":    "server_error",
+				"param":   nil,
+				"code":    "maintenance",
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("failed to encode maintenance body: %w", err)
+		}
+		body = string(encoded) + "\n"
+	}
+
+	retryAfterValue := fmt.Sprintf("%d", retryAfter)
+	return registerMuxHandler(s.mux, pattern, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", retryAfterValue)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, body)
 	})
 }
 
