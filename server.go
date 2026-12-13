@@ -550,9 +550,8 @@ func (m *multiReadCloser) Close() error {
 	return err
 }
 
-// decompressReader returns a reader that lazily decompresses the input based on
-// Content-Encoding. Supports: gzip, x-gzip, deflate (zlib + raw fallback), br,
-// identity, and comma-separated chains.
+// decompressReader lazily decodes a logged body and caps the decoded output.
+// Identity-only bodies pass through without a limit.
 func decompressReader(r io.Reader, encoding string) (io.ReadCloser, error) {
 	encodings, err := parseContentEncodings(encoding)
 	if err != nil {
@@ -578,7 +577,10 @@ func decompressReader(r io.Reader, encoding string) (io.ReadCloser, error) {
 			current = brotli.NewReader(current)
 		}
 	}
-	return &multiReadCloser{Reader: current, closers: closers}, nil
+	return &multiReadCloser{
+		Reader:  newCappedDecompressedReader(current, r, maxLoggedDecompressedBytes),
+		closers: closers,
+	}, nil
 }
 
 // maxLoggedDecompressedBytes bounds how much of one decompressed body is
@@ -595,7 +597,8 @@ type cappedDecompressedReader struct {
 	source       io.Reader
 	limit        int64
 	remaining    int64
-	tail         io.Reader
+	tail         *strings.Reader
+	tailErr      error
 }
 
 func newCappedDecompressedReader(decompressed, source io.Reader, limit int64) *cappedDecompressedReader {
@@ -604,6 +607,9 @@ func newCappedDecompressedReader(decompressed, source io.Reader, limit int64) *c
 
 func (c *cappedDecompressedReader) Read(p []byte) (int, error) {
 	if c.tail != nil {
+		if c.tail.Len() == 0 && c.tailErr != nil {
+			return 0, c.tailErr
+		}
 		return c.tail.Read(p)
 	}
 	if c.remaining > 0 {
@@ -619,13 +625,18 @@ func (c *cappedDecompressedReader) Read(p []byte) (int, error) {
 	for {
 		n, err := c.decompressed.Read(probe[:])
 		if n > 0 {
+			if err != io.EOF {
+				c.tailErr = err
+			}
 			break
 		}
 		if err != nil {
 			return 0, err
 		}
 	}
-	_, _ = io.Copy(io.Discard, c.source)
+	// Report an interrupted capture after the logger has written the notice.
+	_, drainErr := io.Copy(io.Discard, c.source)
+	c.tailErr = errors.Join(c.tailErr, drainErr)
 	c.tail = strings.NewReader(fmt.Sprintf("\r\n[logging-proxy: decompressed body truncated at %d bytes]\r\n", c.limit))
 	return c.tail.Read(p)
 }
@@ -643,7 +654,7 @@ func logDecompressedRequest(logger Logger, metadata RequestMetadata, timestamp t
 			stripEncoding = false
 		} else {
 			defer decompressed.Close()
-			bodyReader = newCappedDecompressedReader(decompressed, body, maxLoggedDecompressedBytes)
+			bodyReader = decompressed
 		}
 	}
 
@@ -681,7 +692,7 @@ func logDecompressedResponse(logger Logger, metadata RequestMetadata, timestamp 
 			stripEncoding = false
 		} else {
 			defer decompressed.Close()
-			bodyReader = newCappedDecompressedReader(decompressed, body, maxLoggedDecompressedBytes)
+			bodyReader = decompressed
 		}
 	}
 

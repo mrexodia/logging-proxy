@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // trackingReader records how much of it was read and whether it reached EOF.
@@ -64,6 +65,53 @@ func TestCappedDecompressedReaderPassesErrorsBelowTheLimit(t *testing.T) {
 	got, err := io.ReadAll(newCappedDecompressedReader(broken, strings.NewReader(""), 3))
 	if err == nil || strings.Contains(string(got), truncationNotice) {
 		t.Errorf("got %q, %v; want the error and no notice", got, err)
+	}
+}
+
+func TestTruncatedCaptureReportsDrainError(t *testing.T) {
+	dir := t.TempDir()
+	logger, err := NewFileLogger(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interrupted := errors.New("copy interrupted")
+	source := io.MultiReader(strings.NewReader("remaining"), iotestErrReader{interrupted})
+	body := newCappedDecompressedReader(strings.NewReader("abcdef"), source, 5)
+	logger.LogResponse(RequestMetadata{ID: "test"}, time.Now(), io.NopCloser(body))
+
+	_, events := waitForFileLogEvents(t, dir, 2)
+	last := events[1]
+	if last.Completed || last.Error != interrupted.Error() {
+		t.Errorf("interrupted capture: completed=%v, error=%q", last.Completed, last.Error)
+	}
+	if want := int64(len("abcde\r\n" + truncationNotice + " 5 bytes]\r\n")); last.BytesWritten != want {
+		t.Errorf("wrote %d bytes, want %d including the truncation notice", last.BytesWritten, want)
+	}
+}
+
+type logSizeCounter struct{ request, response int64 }
+
+func (l *logSizeCounter) LogRequest(_ RequestMetadata, _ time.Time, stream io.ReadCloser) {
+	defer stream.Close()
+	l.request, _ = io.Copy(io.Discard, stream)
+}
+
+func (l *logSizeCounter) LogResponse(_ RequestMetadata, _ time.Time, stream io.ReadCloser) {
+	defer stream.Close()
+	l.response, _ = io.Copy(io.Discard, stream)
+}
+
+func TestIdentityBodiesAreLoggedInFull(t *testing.T) {
+	const size = maxLoggedDecompressedBytes + 1024
+	body := func() io.ReadCloser { return io.NopCloser(io.LimitReader(zeroReader{}, size)) }
+	for _, encoding := range []string{"identity", "Identity, identity"} {
+		logger := &logSizeCounter{}
+		headers := http.Header{"Content-Encoding": {encoding}}
+		logDecompressedRequest(logger, RequestMetadata{}, time.Now(), "POST", "/", "HTTP/1.1", headers, encoding, body())
+		logDecompressedResponse(logger, RequestMetadata{}, time.Now(), "HTTP/1.1", "200 OK", headers, encoding, body())
+		if logger.request != size+int64(len("POST / HTTP/1.1\r\n\r\n")) || logger.response != size+int64(len("HTTP/1.1 200 OK\r\n\r\n")) {
+			t.Errorf("%q: expected %d body bytes plus headers, got request=%d response=%d", encoding, size, logger.request, logger.response)
+		}
 	}
 }
 

@@ -342,11 +342,10 @@ incomplete stream.
 
 For MITM HTTPS requests, the `.bin` files contain decrypted HTTP headers and bodies.
 
-Compressed bodies (`Content-Encoding`) are logged decompressed, up to 64 MiB
-per body. Past that, the logged body ends with a
-`[logging-proxy: decompressed body truncated at 67108864 bytes]` line, so a
-small decompression bomb cannot fill the log's disk. Forwarding is not
-affected: the compressed bytes always pass through whole.
+The proxy logs up to 64 MiB per decompressed request or response body. For
+larger bodies it appends a `[logging-proxy: decompressed body truncated at 67108864 bytes]`
+line to the log. This limit leaves forwarding unchanged and does not apply to
+uncompressed bodies, including those with `Content-Encoding: identity`.
 
 ### Moving existing logs into daily directories
 
