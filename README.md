@@ -60,6 +60,8 @@ routes:
     destination: "http://127.0.0.1:8080/v1/"
 ```
 
+Route destinations may include `${VARIABLE}` references, such as `destination: "${VENTRIS_BASE_URL}/v1"`. Variables are read from the process environment first, then from an optional `.env` file beside the selected config file. Existing process variables override `.env`; a referenced variable that is missing or empty causes startup to fail.
+
 ### Reverse proxy route authorization
 
 A route can inject an authorization credential into its backend requests:
@@ -79,7 +81,7 @@ routes:
       # client_key: "${LOCAL_PROXY_ACCESS_KEY}" # Legacy single key, still supported
 ```
 
-Keys may be literal values or exact `${VARIABLE}` references. Variables are read from the process environment first, then from an optional `.env` file beside the selected config file. Existing process variables override `.env`; a referenced variable that is missing or empty causes startup to fail.
+Keys may be literal values or exact `${VARIABLE}` references and use the same process environment and adjacent `.env` resolution as route destinations.
 
 For the `Authorization` header, `template` defaults to `Bearer {}`. Other header names require an explicit template such as `{}` for a raw API key. A template must contain exactly one literal `{}` and formats the backend key and every client key. At least one backend or client key is required:
 

@@ -676,7 +676,7 @@ func crlHostname(configuredHostname, listenHost string, port int) (string, error
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
-var environmentReferencePattern = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
+var environmentReferencePattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 func renderAuthorizationValue(template, key string) string {
 	return strings.Replace(template, "{}", key, 1)
@@ -694,13 +694,7 @@ func readDotEnv(configFilename string) (map[string]string, error) {
 	return nil, fmt.Errorf("failed to read %s: %w", dotEnvFilename, err)
 }
 
-func resolveEnvironmentValue(value string, dotEnv map[string]string) (string, error) {
-	matches := environmentReferencePattern.FindStringSubmatch(value)
-	if matches == nil {
-		return value, nil
-	}
-
-	name := matches[1]
+func resolveEnvironmentVariable(name string, dotEnv map[string]string) (string, error) {
 	if resolved, ok := os.LookupEnv(name); ok {
 		if resolved == "" {
 			return "", fmt.Errorf("environment variable %s is empty", name)
@@ -714,6 +708,37 @@ func resolveEnvironmentValue(value string, dotEnv map[string]string) (string, er
 		return resolved, nil
 	}
 	return "", fmt.Errorf("environment variable %s is not set", name)
+}
+
+// resolveEnvironmentValue resolves only an exact ${VARIABLE} value. This keeps
+// credentials literal unless the whole configured value is an explicit reference.
+func resolveEnvironmentValue(value string, dotEnv map[string]string) (string, error) {
+	matches := environmentReferencePattern.FindStringSubmatch(value)
+	if matches == nil || matches[0] != value {
+		return value, nil
+	}
+	return resolveEnvironmentVariable(matches[1], dotEnv)
+}
+
+// expandEnvironmentValues expands every ${VARIABLE} reference within a value.
+func expandEnvironmentValues(value string, dotEnv map[string]string) (string, error) {
+	var expansionErr error
+	expanded := environmentReferencePattern.ReplaceAllStringFunc(value, func(reference string) string {
+		if expansionErr != nil {
+			return reference
+		}
+		matches := environmentReferencePattern.FindStringSubmatch(reference)
+		resolved, err := resolveEnvironmentVariable(matches[1], dotEnv)
+		if err != nil {
+			expansionErr = err
+			return reference
+		}
+		return resolved
+	})
+	if expansionErr != nil {
+		return "", expansionErr
+	}
+	return expanded, nil
 }
 
 func resolveRouteAuthorization(routeName string, authorization *AuthorizationConfig, dotEnv map[string]string) error {
@@ -827,6 +852,10 @@ func loadConfig(filename string) (*Config, error) {
 	}
 
 	for routeName, route := range config.Routes {
+		route.Destination, err = expandEnvironmentValues(route.Destination, dotEnv)
+		if err != nil {
+			return nil, fmt.Errorf("route %s destination: %w", routeName, err)
+		}
 		if err := resolveRouteAuthorization(routeName, route.Authorization, dotEnv); err != nil {
 			return nil, err
 		}

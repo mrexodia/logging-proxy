@@ -119,8 +119,8 @@ routes:
     authorization:
       backend_key: "${ORCAROUTER_API_KEY}"
   ventris:
-    pattern: "/ventris/"
-    destination: "https://infra.ventris.io/v1"
+    pattern: "/v1/"
+    destination: "${VENTRIS_BASE_URL}"
     authorization:
       backend_key: "${VENTRIS_API_KEY}"
   subq:

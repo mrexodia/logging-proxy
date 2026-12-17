@@ -274,6 +274,80 @@ logging:
 	}
 }
 
+func TestLoadConfigResolvesRouteDestinationsFromEnvironmentAndDotEnv(t *testing.T) {
+	const processVariable = "LOGGING_PROXY_TEST_PROCESS_DESTINATION"
+	const dotEnvVariable = "LOGGING_PROXY_TEST_DOTENV_DESTINATION"
+
+	oldDotEnv, hadDotEnv := os.LookupEnv(dotEnvVariable)
+	if err := os.Unsetenv(dotEnvVariable); err != nil {
+		t.Fatalf("failed to unset test environment variable: %v", err)
+	}
+	t.Cleanup(func() {
+		if hadDotEnv {
+			os.Setenv(dotEnvVariable, oldDotEnv)
+		} else {
+			os.Unsetenv(dotEnvVariable)
+		}
+	})
+	t.Setenv(processVariable, "https://process.example")
+
+	path := writeTestConfig(t, `
+server: {}
+routes:
+  process:
+    pattern: "/process/"
+    destination: "${LOGGING_PROXY_TEST_PROCESS_DESTINATION}/v1/"
+  dotenv:
+    pattern: "/dotenv/"
+    destination: "${LOGGING_PROXY_TEST_DOTENV_DESTINATION}/v1/"
+`)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), ".env"), []byte(
+		processVariable+"=https://dotenv-override.example\n"+
+			dotEnvVariable+"=https://dotenv.example\n"), 0600); err != nil {
+		t.Fatalf("failed to write .env: %v", err)
+	}
+
+	config, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if got := config.Routes["process"].Destination; got != "https://process.example/v1/" {
+		t.Fatalf("process destination = %q, want process environment value", got)
+	}
+	if got := config.Routes["dotenv"].Destination; got != "https://dotenv.example/v1/" {
+		t.Fatalf("dotenv destination = %q, want .env value", got)
+	}
+}
+
+func TestLoadConfigRejectsMissingRouteDestinationEnvironmentVariable(t *testing.T) {
+	const variable = "LOGGING_PROXY_TEST_MISSING_DESTINATION"
+	old, hadValue := os.LookupEnv(variable)
+	if err := os.Unsetenv(variable); err != nil {
+		t.Fatalf("failed to unset test environment variable: %v", err)
+	}
+	t.Cleanup(func() {
+		if hadValue {
+			os.Setenv(variable, old)
+		} else {
+			os.Unsetenv(variable)
+		}
+	})
+
+	_, err := loadConfig(writeTestConfig(t, `
+server: {}
+routes:
+  api:
+    pattern: "/api/"
+    destination: "${LOGGING_PROXY_TEST_MISSING_DESTINATION}/v1"
+`))
+	if err == nil {
+		t.Fatal("expected a missing destination environment variable to fail")
+	}
+	if !strings.Contains(err.Error(), "route api destination") || !strings.Contains(err.Error(), variable) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestLoadConfigAppliesRouteAuthorizationDefaults(t *testing.T) {
 	config, err := loadConfig(writeTestConfig(t, `
 server: {}
